@@ -1,0 +1,16 @@
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+WORKDIR /app
+
+COPY TicketBooking.Api/TicketBooking.Api.csproj TicketBooking.Api/
+RUN dotnet restore TicketBooking.Api/TicketBooking.Api.csproj
+
+COPY TicketBooking.Api/ TicketBooking.Api/
+WORKDIR /app/TicketBooking.Api
+RUN dotnet publish -c Release -o /out
+
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
+WORKDIR /app
+COPY --from=build /out .
+EXPOSE 8080
+ENTRYPOINT ["dotnet", "TicketBooking.Api.dll"]
+

@@ -1,0 +1,30 @@
+services:
+  ticket-api:
+    build:
+      context: .
+      dockerfile: TicketBooking.Api/Dockerfile
+    container_name: ticket-api
+    ports:
+      - "5000:8080"
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - ASPNETCORE_URLS=http://+:8080
+    networks:
+      - ticket-network
+
+  ticket-client:
+    build:
+      context: .
+      dockerfile: TicketBooking.Client/Dockerfile
+    container_name: ticket-client
+    environment:
+      - API_BASE_URL=http://ticket-api:8080
+    depends_on:
+      - ticket-api
+    networks:
+      - ticket-network
+
+networks:
+  ticket-network:
+    driver: bridge
+

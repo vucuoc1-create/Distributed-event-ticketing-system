@@ -1,0 +1,35 @@
+namespace TicketBooking.Api.Models;
+
+public sealed record EventDto(
+    int Id,
+    string Title,
+    string Description,
+    string Location,
+    DateTimeOffset EventDate,
+    int TotalTickets,
+    int AvailableTickets,
+    decimal TicketPrice
+);
+
+public sealed record CreateBookingRequest(
+    int EventId,
+    string UserId,
+    int Quantity
+);
+
+public sealed record BookingDto(
+    Guid Id,
+    int EventId,
+    string EventTitle,
+    string UserId,
+    int Quantity,
+    decimal TotalPrice,
+    string Status,
+    DateTimeOffset CreatedAt
+);
+
+public sealed record ApiError(
+    string Code,
+    string Message
+);
+
