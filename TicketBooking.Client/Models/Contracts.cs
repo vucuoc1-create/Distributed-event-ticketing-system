@@ -25,11 +25,18 @@ public sealed record BookingDto(
     int Quantity,
     decimal TotalPrice,
     string Status,
-    DateTimeOffset CreatedAt
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt
+);
+
+public sealed record BookingStatusMessage(
+    Guid BookingId,
+    string Status,
+    string Message,
+    DateTimeOffset UpdatedAt
 );
 
 public sealed record ApiError(
     string Code,
     string Message
 );
-
