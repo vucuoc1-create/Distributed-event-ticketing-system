@@ -1,11 +1,13 @@
 using Microsoft.AspNetCore.SignalR;
+using TicketBooking.Api.GraphQL;
 using TicketBooking.Api.Hubs;
 using TicketBooking.Api.Models;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Đăng ký dịch vụ SignalR vào DI container theo chuẩn Chapter 03
+// Đăng ký dịch vụ SignalR (Chapter 03) và bộ thực thi GraphQL (Chapter 04)
 builder.Services.AddSignalR();
+builder.Services.AddSingleton<TicketGraphqlExecutor>();
 
 var app = builder.Build();
 
@@ -25,7 +27,7 @@ var events = new List<EventDto>
     new(
         Id: 2,
         Title: "Hội thảo Công nghệ Ứng dụng Phân tán & Cloud",
-        Description: "Chuyên đề kiến trúc Microservices, SignalR, RabbitMQ và .NET 10",
+        Description: "Chuyên đề kiến trúc Microservices, SignalR, GraphQL, RabbitMQ và .NET 10",
         Location: "Hội trường A - Đại học Quốc Gia, TP. Hồ Chí Minh",
         EventDate: DateTimeOffset.UtcNow.AddDays(30),
         TotalTickets: 200,
@@ -53,113 +55,115 @@ app.MapGet("/", () => Results.Ok(new
     service = "TicketBooking.Api",
     status = "running",
     version = "1.0.0",
-    chapter = "Chapter 03 - Real-time Communication with SignalR",
+    chapter = "Chapter 04 - Client APIs: REST, SignalR & GraphQL",
     signalRHub = "/hubs/tickets",
+    graphqlEndpoint = "/graphql",
+    graphqlSchemaEndpoint = "/graphql/schema",
     timestamp = DateTimeOffset.UtcNow
 }));
 
-// 1. GET /events: Tra cứu danh sách sự kiện và số vé còn lại
-app.MapGet("/events", () =>
-{
-    lock (stateLock)
-    {
-        return Results.Ok(events.ToList());
-    }
-});
-app.MapGet("/api/events", () =>
-{
-    lock (stateLock)
-    {
-        return Results.Ok(events.ToList());
-    }
-});
+// -------------------------------------------------------------
+// RESTful API Endpoints (Chapter 02 & Đề tài 03)
+// -------------------------------------------------------------
+app.MapGet("/events", GetAllEvents);
+app.MapGet("/api/events", GetAllEvents);
 
-// 2. GET /events/{id}: Tra cứu chi tiết sự kiện
-app.MapGet("/events/{id:int}", (int id) =>
-{
-    lock (stateLock)
-    {
-        var ev = events.FirstOrDefault(e => e.Id == id);
-        return ev is null
-            ? Results.NotFound(new ApiError("EVENT_NOT_FOUND", $"Không tìm thấy sự kiện với mã ID = {id}."))
-            : Results.Ok(ev);
-    }
-});
-app.MapGet("/api/events/{id:int}", (int id) =>
-{
-    lock (stateLock)
-    {
-        var ev = events.FirstOrDefault(e => e.Id == id);
-        return ev is null
-            ? Results.NotFound(new ApiError("EVENT_NOT_FOUND", $"Không tìm thấy sự kiện với mã ID = {id}."))
-            : Results.Ok(ev);
-    }
-});
+app.MapGet("/events/{id:int}", GetEventById);
+app.MapGet("/api/events/{id:int}", GetEventById);
 
-// 3. POST /bookings: Gửi yêu cầu đặt vé (REST tạo tài nguyên + SignalR đẩy trạng thái thời gian thực)
 app.MapPost("/bookings", (CreateBookingRequest request, IHubContext<TicketHub> hubContext) =>
-{
-    return HandleCreateBooking(request, hubContext);
-});
+    HandleCreateBooking(request, hubContext, "/bookings"));
 app.MapPost("/api/bookings", (CreateBookingRequest request, IHubContext<TicketHub> hubContext) =>
-{
-    return HandleCreateBooking(request, hubContext);
-});
+    HandleCreateBooking(request, hubContext, "/api/bookings"));
 
-// 4. GET /bookings/{id}: Tra cứu trạng thái yêu cầu đặt vé
-app.MapGet("/bookings/{id:guid}", (Guid id) =>
-{
-    lock (stateLock)
-    {
-        var booking = bookings.FirstOrDefault(b => b.Id == id);
-        return booking is null
-            ? Results.NotFound(new ApiError("BOOKING_NOT_FOUND", $"Không tìm thấy yêu cầu đặt vé với mã {id}."))
-            : Results.Ok(booking);
-    }
-});
-app.MapGet("/api/bookings/{id:guid}", (Guid id) =>
-{
-    lock (stateLock)
-    {
-        var booking = bookings.FirstOrDefault(b => b.Id == id);
-        return booking is null
-            ? Results.NotFound(new ApiError("BOOKING_NOT_FOUND", $"Không tìm thấy yêu cầu đặt vé với mã {id}."))
-            : Results.Ok(booking);
-    }
-});
+app.MapGet("/bookings/{id:guid}", GetBookingById);
+app.MapGet("/api/bookings/{id:guid}", GetBookingById);
 
-// 5. GET /users/{userId}/bookings: Tra cứu danh sách vé của một người dùng
-app.MapGet("/users/{userId}/bookings", (string userId) =>
-{
-    lock (stateLock)
-    {
-        var userBookings = bookings
-            .Where(b => string.Equals(b.UserId, userId, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-        return Results.Ok(userBookings);
-    }
-});
-app.MapGet("/api/users/{userId}/bookings", (string userId) =>
-{
-    lock (stateLock)
-    {
-        var userBookings = bookings
-            .Where(b => string.Equals(b.UserId, userId, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-        return Results.Ok(userBookings);
-    }
-});
+app.MapGet("/users/{userId}/bookings", GetUserBookings);
+app.MapGet("/api/users/{userId}/bookings", GetUserBookings);
 
-// Ánh xạ SignalR Hub vào tuyến đường công khai
+// -------------------------------------------------------------
+// SignalR Hub Endpoints (Chapter 03)
+// -------------------------------------------------------------
 app.MapHub<TicketHub>("/hubs/tickets");
 app.MapHub<TicketHub>("/hubs/bookings");
+
+// -------------------------------------------------------------
+// GraphQL Endpoints (Chapter 04)
+// Điểm cuối duy nhất POST /graphql phục vụ truy vấn linh hoạt theo trường
+// -------------------------------------------------------------
+app.MapGet("/graphql/schema", () => Results.Text(TicketGraphqlExecutor.SchemaSdl, "text/plain"));
+
+app.MapPost("/graphql", (GraphqlRequest request, TicketGraphqlExecutor executor) =>
+{
+    List<EventDto> eventsSnapshot;
+    List<BookingDto> bookingsSnapshot;
+
+    lock (stateLock)
+    {
+        eventsSnapshot = events.ToList();
+        bookingsSnapshot = bookings.ToList();
+    }
+
+    var response = executor.Execute(request.Query, eventsSnapshot, bookingsSnapshot);
+
+    if (response.HasErrors)
+    {
+        app.Logger.LogWarning("GraphQL query failed: Errors={Errors}", string.Join(" | ", response.Errors!));
+        return Results.BadRequest(response);
+    }
+
+    app.Logger.LogInformation("GraphQL query executed successfully.");
+    return Results.Ok(response);
+});
 
 app.Run();
 
 // -------------------------------------------------------------
-// Hàm xử lý tạo booking (REST API)
+// Các hàm xử lý nghiệp vụ REST API
 // -------------------------------------------------------------
-IResult HandleCreateBooking(CreateBookingRequest request, IHubContext<TicketHub> hubContext)
+IResult GetAllEvents()
+{
+    lock (stateLock)
+    {
+        return Results.Ok(events.ToList());
+    }
+}
+
+IResult GetEventById(int id)
+{
+    lock (stateLock)
+    {
+        var ev = events.FirstOrDefault(e => e.Id == id);
+        return ev is null
+            ? Results.NotFound(new ApiError("EVENT_NOT_FOUND", $"Không tìm thấy sự kiện với mã ID = {id}."))
+            : Results.Ok(ev);
+    }
+}
+
+IResult GetBookingById(Guid id)
+{
+    lock (stateLock)
+    {
+        var booking = bookings.FirstOrDefault(b => b.Id == id);
+        return booking is null
+            ? Results.NotFound(new ApiError("BOOKING_NOT_FOUND", $"Không tìm thấy yêu cầu đặt vé với mã {id}."))
+            : Results.Ok(booking);
+    }
+}
+
+IResult GetUserBookings(string userId)
+{
+    lock (stateLock)
+    {
+        var userBookings = bookings
+            .Where(b => string.Equals(b.UserId, userId, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        return Results.Ok(userBookings);
+    }
+}
+
+IResult HandleCreateBooking(CreateBookingRequest request, IHubContext<TicketHub> hubContext, string baseRoute)
 {
     if (string.IsNullOrWhiteSpace(request.UserId))
     {
@@ -171,13 +175,12 @@ IResult HandleCreateBooking(CreateBookingRequest request, IHubContext<TicketHub>
         return Results.BadRequest(new ApiError("INVALID_QUANTITY", "Số lượng vé đặt phải lớn hơn 0."));
     }
 
-    EventDto? ev;
     BookingDto booking;
     var now = DateTimeOffset.UtcNow;
 
     lock (stateLock)
     {
-        ev = events.FirstOrDefault(e => e.Id == request.EventId);
+        var ev = events.FirstOrDefault(e => e.Id == request.EventId);
         if (ev is null)
         {
             return Results.NotFound(new ApiError("EVENT_NOT_FOUND", $"Không tìm thấy sự kiện với mã ID = {request.EventId}."));
@@ -213,7 +216,7 @@ IResult HandleCreateBooking(CreateBookingRequest request, IHubContext<TicketHub>
     // Kích hoạt tác vụ nền mô phỏng xử lý bất đồng bộ và đẩy thông báo qua SignalR (Chapter 03)
     _ = SimulateBookingProcessingAsync(booking.Id, events, bookings, stateLock, hubContext, app.Logger);
 
-    return Results.Created($"/bookings/{booking.Id}", booking);
+    return Results.Created($"{baseRoute}/{booking.Id}", booking);
 }
 
 // -------------------------------------------------------------
@@ -234,7 +237,7 @@ static async Task SimulateBookingProcessingAsync(
         bookingId,
         newStatus: "Processing",
         message: "Hệ thống đang tiến hành kiểm tra số lượng vé và xử lý thanh toán...",
-        events, bookings, stateLock, hubContext, logger);
+        bookings, stateLock, hubContext, logger);
 
     // Bước 2: Mô phỏng xử lý kiểm tra vé và ghi nhận kết quả (2.5 giây)
     await Task.Delay(TimeSpan.FromSeconds(2.5));
@@ -270,7 +273,7 @@ static async Task SimulateBookingProcessingAsync(
         bookingId,
         newStatus: finalStatus,
         message: finalMessage,
-        events, bookings, stateLock, hubContext, logger);
+        bookings, stateLock, hubContext, logger);
 }
 
 // -------------------------------------------------------------
@@ -280,7 +283,6 @@ static async Task UpdateBookingStatusAsync(
     Guid bookingId,
     string newStatus,
     string message,
-    List<EventDto> events,
     List<BookingDto> bookings,
     object stateLock,
     IHubContext<TicketHub> hubContext,

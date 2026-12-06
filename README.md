@@ -15,16 +15,17 @@ Client -> Ticket API -> RabbitMQ -> Booking Worker -> Database
 ### Hiện trạng triển khai (Theo tiến độ học phần):
 - **Chapter 01:** Khởi tạo kiến trúc phân tán cơ bản với 2 tiến trình độc lập (`TicketBooking.Api` và `TicketBooking.Client`) giao tiếp qua HTTP.
 - **Chapter 02:** Chuẩn hóa RESTful API theo tài nguyên, tách DTOs, kiểm tra hợp lệ tại biên và chuẩn hóa mã trạng thái HTTP (`200`, `201`, `400`, `404`).
-- **Chapter 03 (Mới nhất):** Tích hợp kênh truyền thông thời gian thực với **SignalR Hub** (`/hubs/tickets`). REST API đảm nhiệm tạo và đọc tài nguyên, trong khi SignalR đẩy thông báo cập nhật trạng thái bất đồng bộ (`Pending` -> `Processing` -> `Confirmed` / `Rejected`) và cập nhật số vé còn lại theo nhóm (`Group`).
+- **Chapter 03:** Tích hợp kênh truyền thông thời gian thực với **SignalR Hub** (`/hubs/tickets`). REST API đảm nhiệm tạo và đọc tài nguyên, còn SignalR đẩy thông báo cập nhật trạng thái bất đồng bộ (`Pending` -> `Processing` -> `Confirmed` / `Rejected`) theo nhóm (`Group`).
+- **Chapter 04 (Mới nhất):** Bổ sung kiểu API truy vấn linh hoạt **GraphQL** (`POST /graphql`) chạy song song cùng REST và SignalR. Giải quyết các bài toán *Over-fetching* (chọn đúng trường cần thiết cho màn hình Mobile), *Under-fetching* (truy vấn lồng `event -> bookings` trong 1 request cho Dashboard), hỗ trợ tham số lọc (`event(id)`, `bookings(userId)`), và kiểm tra hợp lệ theo lược đồ SDL.
 
 ---
 
-## 2. Danh sách API & SignalR Hub (Theo yêu cầu đề tài)
+## 2. Danh sách API, SignalR Hub & GraphQL
 
 ### Tập điểm cuối RESTful API
 | Phương thức | Tuyến đường (Route) | Chức năng | Mã HTTP thành công |
 |---|---|---|---|
-| `GET` | `/` | Kiểm tra trạng thái hoạt động của API và thông tin SignalR Hub | `200 OK` |
+| `GET` | `/` | Kiểm tra trạng thái hoạt động, thông tin SignalR Hub & GraphQL | `200 OK` |
 | `GET` | `/events` | Tra cứu danh sách sự kiện và số vé còn lại | `200 OK` |
 | `GET` | `/events/{id}` | Tra cứu chi tiết sự kiện theo ID | `200 OK` / `404 Not Found` |
 | `POST` | `/bookings` | Gửi yêu cầu đặt vé (khởi tạo trạng thái `Pending` và kích hoạt luồng xử lý nền) | `201 Created` / `400 Bad Request` |
@@ -34,7 +35,38 @@ Client -> Ticket API -> RabbitMQ -> Booking Worker -> Database
 ### Điểm cuối thời gian thực (SignalR Hub)
 - **Tuyến đường:** `/hubs/tickets`
 - **Phương thức Hub (Client gọi lên Server):** `WatchBooking(string bookingId)` $\rightarrow$ Gia nhập nhóm theo dõi `booking:{bookingId}`.
-- **Sự kiện đẩy từ Server về Client:** `BookingStatusChanged` $\rightarrow$ Nhận đối tượng `BookingStatusMessage` (gồm `BookingId`, `Status`, `Message`, `UpdatedAt`).
+- **Sự kiện đẩy từ Server về Client:** `BookingStatusChanged` $\rightarrow$ Nhận đối tượng `BookingStatusMessage` (`BookingId`, `Status`, `Message`, `UpdatedAt`).
+
+### Điểm cuối GraphQL (`POST /graphql` & `GET /graphql/schema`)
+- **Lược đồ (SDL):** Định nghĩa các kiểu `Event`, `Booking` và `Query` (`events`, `event(id: ID!)`, `bookings(userId: String)`).
+- **Truy vấn mẫu rút gọn (tránh Over-fetching):**
+  ```graphql
+  query {
+    events {
+      id
+      title
+      availableTickets
+    }
+  }
+  ```
+- **Truy vấn mẫu lồng nhau (tránh Under-fetching):**
+  ```graphql
+  query {
+    event(id: 1) {
+      id
+      title
+      availableTickets
+      bookingCount
+      bookings {
+        id
+        userId
+        quantity
+        totalPrice
+        status
+      }
+    }
+  }
+  ```
 
 ---
 
@@ -42,25 +74,27 @@ Client -> Ticket API -> RabbitMQ -> Booking Worker -> Database
 
 ```
 src/
-├── docker-compose.yml              # Khởi chạy toàn bộ hệ thống bằng Docker
-├── TicketBookingSystem.sln         # Visual Studio Solution
-├── .gitignore                      # Loại bỏ thư mục build/cache
-├── README.md                       # Tài liệu hướng dẫn
+├── docker-compose.yml                  # Khởi chạy toàn bộ hệ thống bằng Docker
+├── TicketBookingSystem.sln             # Visual Studio Solution
+├── .gitignore                          # Loại bỏ thư mục build/cache
+├── README.md                           # Tài liệu hướng dẫn
 ├── TicketBooking.Api/
-│   ├── Dockerfile                  # Container hóa Ticket API (.NET 10)
-│   ├── Program.cs                  # Khởi tạo WebApplication, Minimal API routes & SignalR Hub
-│   ├── appsettings.json            # Cấu hình môi trường & logging
+│   ├── Dockerfile                      # Container hóa Ticket API (.NET 10)
+│   ├── Program.cs                      # WebApplication, Minimal API, SignalR Hub & GraphQL endpoint
+│   ├── appsettings.json                # Cấu hình môi trường & logging
 │   ├── TicketBooking.Api.csproj
+│   ├── GraphQL/
+│   │   └── TicketGraphqlExecutor.cs    # Lược đồ SDL, parser, validator & resolver GraphQL
 │   ├── Hubs/
-│   │   └── TicketHub.cs            # SignalR Hub và quy ước nhóm theo dõi
+│   │   └── TicketHub.cs                # SignalR Hub và quy ước nhóm theo dõi
 │   └── Models/
-│       └── Contracts.cs            # DTOs: EventDto, CreateBookingRequest, BookingDto, BookingStatusMessage, ApiError
+│       └── Contracts.cs                # DTOs & GraphQL Contracts
 └── TicketBooking.Client/
-    ├── Dockerfile                  # Container hóa Client (.NET 10)
-    ├── Program.cs                  # Luồng gọi REST API kết hợp lắng nghe SignalR
+    ├── Dockerfile                      # Container hóa Client (.NET 10)
+    ├── Program.cs                      # Luồng REST + SignalR + GraphQL Client
     ├── TicketBooking.Client.csproj
     └── Models/
-        └── Contracts.cs            # Data Contracts phía Client
+        └── Contracts.cs                # Data Contracts phía Client
 ```
 
 ---
@@ -90,16 +124,6 @@ src/
    ```bash
    dotnet run --project TicketBooking.Client/TicketBooking.Client.csproj -- http://localhost:5000
    ```
-
-### Luồng hoạt động hiển thị ở Client:
-1. Client thiết lập kết nối SignalR Hub tới `http://localhost:5000/hubs/tickets` với cơ chế `WithAutomaticReconnect()`.
-2. Client gọi REST `GET /events` lấy danh sách sự kiện và số vé còn lại.
-3. Client gửi REST `POST /bookings` tạo đơn vé (nhận phản hồi `201 Created`, trạng thái `Pending`).
-4. Client gọi `WatchBooking` trên Hub để tham gia nhóm nhận thông báo của riêng đơn đặt vé đó.
-5. Máy chủ xử lý bất đồng bộ ở nền và đẩy thông báo qua SignalR:
-   - `Pending` $\rightarrow$ `Processing` (Đang kiểm tra và xử lý)
-   - `Processing` $\rightarrow$ `Confirmed` (Xác nhận đặt vé thành công và trừ vé tồn kho)
-6. Client đồng bộ lại trạng thái cuối cùng qua REST `GET /bookings/{id}` và kiểm tra số vé đã trừ tại `GET /events/{id}`.
 
 ### Cách 2: Khởi chạy bằng Docker Compose
 ```bash

@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace TicketBooking.Client.Models;
 
 public sealed record EventDto(
@@ -34,6 +36,15 @@ public sealed record BookingStatusMessage(
     string Status,
     string Message,
     DateTimeOffset UpdatedAt
+);
+
+public sealed record GraphqlRequest(
+    string Query
+);
+
+public sealed record GraphqlResponse(
+    JsonElement? Data,
+    string[]? Errors
 );
 
 public sealed record ApiError(
