@@ -7,10 +7,10 @@ using TicketBooking.Client.Models;
 var apiBaseUrl = Environment.GetEnvironmentVariable("API_BASE_URL")
     ?? (args.Length > 0 ? args[0].TrimEnd('/') : "http://localhost:5000");
 
-Console.WriteLine("============================================================================");
-Console.WriteLine("  HỆ THỐNG ĐẶT VÉ SỰ KIỆN PHÂN TÁN - CONSOLE CLIENT (CHAPTER 04)            ");
-Console.WriteLine("  KẾT HỢP RESTFUL API (CH.02) + SIGNALR REALTIME (CH.03) + GRAPHQL (CH.04)  ");
-Console.WriteLine("============================================================================");
+Console.WriteLine("====================================================================================");
+Console.WriteLine("  HỆ THỐNG ĐẶT VÉ SỰ KIỆN PHÂN TÁN - CONSOLE CLIENT (CHAPTER 05)                    ");
+Console.WriteLine("  REST (CH.02) + SIGNALR (CH.03) + GRAPHQL (CH.04) + INTERNAL GRPC (CH.05)          ");
+Console.WriteLine("====================================================================================");
 Console.WriteLine($"Kết nối tới Ticket API tại: {apiBaseUrl}\n");
 
 using var http = new HttpClient
@@ -109,7 +109,7 @@ try
         return;
     }
 
-    Console.WriteLine($" -> Đã tạo đơn [{createdBooking.Id}] | Trạng thái ban đầu: [{createdBooking.Status}]\n");
+    Console.WriteLine($" -> Đã tạo đơn [{createdBooking.Id}] | Trạng thái: [{createdBooking.Status}] | Tổng tiền (gRPC tính gồm phí 5%): {createdBooking.TotalPrice:N0} VND\n");
 
     // -------------------------------------------------------------
     // [BƯỚC 4] Theo dõi đơn đặt vé qua SignalR Group và chờ xác nhận
@@ -225,7 +225,11 @@ try
     var badReqResp = await http.PostAsJsonAsync("/bookings", new CreateBookingRequest(targetEvent.Id, currentUserId, 0));
     await PrintApiErrorAsync(badReqResp);
 
-    Console.WriteLine("\n[HOÀN TẤT] Toàn bộ luồng REST + SignalR + GraphQL (Chapter 04) đã chạy thành công!");
+    Console.WriteLine(" -> Test 3: Đặt vé vượt giới hạn chính sách gRPC (Quantity = 15, tối đa 10 vé/đơn)...");
+    var policyRejectedResp = await http.PostAsJsonAsync("/bookings", new CreateBookingRequest(targetEvent.Id, currentUserId, 15));
+    await PrintApiErrorAsync(policyRejectedResp);
+
+    Console.WriteLine("\n[HOÀN TẤT] Toàn bộ luồng REST + SignalR + GraphQL + gRPC nội bộ (Chapter 05) đã chạy thành công!");
 }
 catch (HttpRequestException ex)
 {

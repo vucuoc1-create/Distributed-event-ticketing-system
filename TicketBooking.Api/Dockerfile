@@ -2,6 +2,7 @@ FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /app
 
 COPY TicketBooking.Api/TicketBooking.Api.csproj TicketBooking.Api/
+COPY TicketBooking.GrpcService/Protos/ TicketBooking.GrpcService/Protos/
 RUN dotnet restore TicketBooking.Api/TicketBooking.Api.csproj
 
 COPY TicketBooking.Api/ TicketBooking.Api/
@@ -13,4 +14,3 @@ WORKDIR /app
 COPY --from=build /out .
 EXPOSE 8080
 ENTRYPOINT ["dotnet", "TicketBooking.Api.dll"]
-

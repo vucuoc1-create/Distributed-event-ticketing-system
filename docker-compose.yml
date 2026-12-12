@@ -1,4 +1,17 @@
 services:
+  ticket-grpc:
+    build:
+      context: .
+      dockerfile: TicketBooking.GrpcService/Dockerfile
+    container_name: ticket-grpc
+    ports:
+      - "5101:8080"
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - ASPNETCORE_URLS=http://+:8080
+    networks:
+      - ticket-network
+
   ticket-api:
     build:
       context: .
@@ -9,6 +22,10 @@ services:
     environment:
       - ASPNETCORE_ENVIRONMENT=Development
       - ASPNETCORE_URLS=http://+:8080
+      - GrpcServices__BookingValidationUrl=http://ticket-grpc:8080
+      - GrpcServices__RequestTimeoutSeconds=5
+    depends_on:
+      - ticket-grpc
     networks:
       - ticket-network
 
@@ -27,4 +44,3 @@ services:
 networks:
   ticket-network:
     driver: bridge
-
