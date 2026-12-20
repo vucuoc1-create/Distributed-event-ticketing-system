@@ -13,10 +13,15 @@
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
+    <PackageReference Include="RabbitMQ.Client" Version="7.3.0" />
   </ItemGroup>
 
   <ItemGroup>
     <Protobuf Include="..\TicketBooking.GrpcService\Protos\booking_validation.proto" GrpcServices="Client" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\TicketBooking.Contracts\TicketBooking.Contracts.csproj" />
   </ItemGroup>
 
 </Project>

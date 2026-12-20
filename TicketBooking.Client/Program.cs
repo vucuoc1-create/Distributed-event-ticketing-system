@@ -7,10 +7,10 @@ using TicketBooking.Client.Models;
 var apiBaseUrl = Environment.GetEnvironmentVariable("API_BASE_URL")
     ?? (args.Length > 0 ? args[0].TrimEnd('/') : "http://localhost:5000");
 
-Console.WriteLine("====================================================================================");
-Console.WriteLine("  HỆ THỐNG ĐẶT VÉ SỰ KIỆN PHÂN TÁN - CONSOLE CLIENT (CHAPTER 05)                    ");
-Console.WriteLine("  REST (CH.02) + SIGNALR (CH.03) + GRAPHQL (CH.04) + INTERNAL GRPC (CH.05)          ");
-Console.WriteLine("====================================================================================");
+Console.WriteLine("==========================================================================================");
+Console.WriteLine("  HỆ THỐNG ĐẶT VÉ SỰ KIỆN PHÂN TÁN - CONSOLE CLIENT (CHAPTER 06)                          ");
+Console.WriteLine("  REST (CH.02) + SIGNALR (CH.03) + GRAPHQL (CH.04) + GRPC (CH.05) + RABBITMQ WORKER (CH.06)");
+Console.WriteLine("==========================================================================================");
 Console.WriteLine($"Kết nối tới Ticket API tại: {apiBaseUrl}\n");
 
 using var http = new HttpClient
@@ -64,6 +64,7 @@ hubConnection.Closed += error =>
 
 try
 {
+    await WaitForApiReadyAsync(http);
     await hubConnection.StartAsync();
     Console.WriteLine($" -> Đã kết nối thành công tới SignalR Hub: {hubUrl}\n");
 
@@ -85,18 +86,19 @@ try
     Console.WriteLine();
 
     // -------------------------------------------------------------
-    // [BƯỚC 3] Tạo đơn đặt vé qua REST API (POST /bookings)
+    // [BƯỚC 3] Tạo đơn đặt vé qua REST API (POST /bookings -> 202 Accepted + RabbitMQ)
     // -------------------------------------------------------------
     var targetEvent = events.First(e => e.AvailableTickets > 0);
     const string currentUserId = "USER_SV001";
     const int bookQuantity = 2;
+    const int bookingPriority = 2;
 
-    Console.WriteLine($"[BƯỚC 3] Gửi yêu cầu đặt vé cho '{targetEvent.Title}' qua REST (POST /bookings)...");
+    Console.WriteLine($"[BƯỚC 3] Gửi yêu cầu đặt vé cho '{targetEvent.Title}' qua REST (POST /bookings, Priority={bookingPriority})...");
     var createResponse = await http.PostAsJsonAsync(
         "/bookings",
-        new CreateBookingRequest(targetEvent.Id, currentUserId, bookQuantity));
+        new CreateBookingRequest(targetEvent.Id, currentUserId, bookQuantity, bookingPriority));
 
-    if (createResponse.StatusCode != HttpStatusCode.Created)
+    if (createResponse.StatusCode is not (HttpStatusCode.Accepted or HttpStatusCode.Created))
     {
         await PrintApiErrorAsync(createResponse);
         return;
@@ -109,6 +111,7 @@ try
         return;
     }
 
+    Console.WriteLine($" -> HTTP {(int)createResponse.StatusCode} {createResponse.StatusCode} | Location: {createResponse.Headers.Location}");
     Console.WriteLine($" -> Đã tạo đơn [{createdBooking.Id}] | Trạng thái: [{createdBooking.Status}] | Tổng tiền (gRPC tính gồm phí 5%): {createdBooking.TotalPrice:N0} VND\n");
 
     // -------------------------------------------------------------
@@ -229,7 +232,7 @@ try
     var policyRejectedResp = await http.PostAsJsonAsync("/bookings", new CreateBookingRequest(targetEvent.Id, currentUserId, 15));
     await PrintApiErrorAsync(policyRejectedResp);
 
-    Console.WriteLine("\n[HOÀN TẤT] Toàn bộ luồng REST + SignalR + GraphQL + gRPC nội bộ (Chapter 05) đã chạy thành công!");
+    Console.WriteLine("\n[HOÀN TẤT] Toàn bộ luồng REST + SignalR + GraphQL + gRPC + RabbitMQ Worker (Chapter 06) đã chạy thành công!");
 }
 catch (HttpRequestException ex)
 {
@@ -239,6 +242,27 @@ catch (HttpRequestException ex)
 catch (Exception ex)
 {
     Console.WriteLine($"\n[LỖI]: {ex.Message}");
+}
+
+static async Task WaitForApiReadyAsync(HttpClient http)
+{
+    for (var attempt = 1; attempt <= 15; attempt++)
+    {
+        try
+        {
+            using var resp = await http.GetAsync("/");
+            if (resp.IsSuccessStatusCode)
+            {
+                return;
+            }
+        }
+        catch (HttpRequestException) when (attempt < 15)
+        {
+            // Chờ API khởi động trong Docker Compose
+        }
+
+        await Task.Delay(TimeSpan.FromSeconds(1));
+    }
 }
 
 static async Task SendGraphqlQueryAsync(HttpClient http, string title, string query)

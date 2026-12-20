@@ -1,4 +1,18 @@
 services:
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: ticket-rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - ticket-network
+
   ticket-grpc:
     build:
       context: .
@@ -24,8 +38,37 @@ services:
       - ASPNETCORE_URLS=http://+:8080
       - GrpcServices__BookingValidationUrl=http://ticket-grpc:8080
       - GrpcServices__RequestTimeoutSeconds=5
+      - RabbitMq__HostName=ticket-rabbitmq
+      - RabbitMq__Port=5672
     depends_on:
-      - ticket-grpc
+      rabbitmq:
+        condition: service_healthy
+      ticket-grpc:
+        condition: service_started
+    networks:
+      - ticket-network
+
+  ticket-worker:
+    build:
+      context: .
+      dockerfile: TicketBooking.Worker/Dockerfile
+    container_name: ticket-worker
+    environment:
+      - DOTNET_ENVIRONMENT=Development
+      - RabbitMq__HostName=ticket-rabbitmq
+      - RabbitMq__Port=5672
+      - WorkerServices__ApiBaseUrl=http://ticket-api:8080
+      - WorkerServices__GrpcValidationUrl=http://ticket-grpc:8080
+      - WorkerServices__GrpcTimeoutSeconds=5
+      - WorkerServices__ProcessingDelayMs=2000
+      - WorkerServices__PrefetchCount=1
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      ticket-api:
+        condition: service_started
+      ticket-grpc:
+        condition: service_started
     networks:
       - ticket-network
 
@@ -38,6 +81,7 @@ services:
       - API_BASE_URL=http://ticket-api:8080
     depends_on:
       - ticket-api
+      - ticket-worker
     networks:
       - ticket-network
 

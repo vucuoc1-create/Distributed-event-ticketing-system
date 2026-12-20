@@ -16,7 +16,8 @@ public sealed record EventDto(
 public sealed record CreateBookingRequest(
     int EventId,
     string UserId,
-    int Quantity
+    int Quantity,
+    int Priority = 1
 );
 
 public sealed record BookingDto(

@@ -2,6 +2,7 @@ using Microsoft.Extensions.Options;
 using TicketBooking.Api.Models;
 using TicketBooking.Api.Options;
 using TicketBooking.Api.Services;
+using TicketBooking.Contracts.Messaging;
 using TicketBooking.Grpc;
 
 namespace TicketBooking.Api.Endpoints;
@@ -10,16 +11,20 @@ public static class BookingEndpoints
 {
     public static void MapTicketBookingEndpoints(this WebApplication app)
     {
-        app.MapGet("/", (IOptions<GrpcClientOptions> grpcOptions) => Results.Ok(new
+        app.MapGet("/", (
+            IOptions<GrpcClientOptions> grpcOptions,
+            IOptions<RabbitMqOptions> rabbitMqOptions) => Results.Ok(new
         {
             service = "TicketBooking.Api",
             status = "running",
             version = "1.0.0",
-            chapter = "Chapter 05 - Service-to-Service Communication with gRPC",
+            chapter = "Chapter 06 - Asynchronous Queue Processing with RabbitMQ & Worker",
             signalRHub = "/hubs/tickets",
             graphqlEndpoint = "/graphql",
             graphqlSchemaEndpoint = "/graphql/schema",
             grpcValidationTarget = grpcOptions.Value.BookingValidationUrl,
+            rabbitMqHost = rabbitMqOptions.Value.HostName,
+            rabbitMqQueue = rabbitMqOptions.Value.QueueName,
             timestamp = DateTimeOffset.UtcNow
         }));
 
@@ -33,19 +38,19 @@ public static class BookingEndpoints
             CreateBookingRequest request,
             InMemoryBookingStore store,
             GrpcBookingValidationGateway grpcGateway,
-            BookingProcessingService processor,
+            RabbitMqBookingPublisher publisher,
             ILoggerFactory loggerFactory,
             HttpContext httpContext) =>
-            HandleCreateBookingAsync(request, store, grpcGateway, processor, loggerFactory.CreateLogger("BookingEndpoints"), httpContext, "/bookings"));
+            HandleCreateBookingAsync(request, store, grpcGateway, publisher, loggerFactory.CreateLogger("BookingEndpoints"), httpContext, "/bookings"));
 
         app.MapPost("/api/bookings", (
             CreateBookingRequest request,
             InMemoryBookingStore store,
             GrpcBookingValidationGateway grpcGateway,
-            BookingProcessingService processor,
+            RabbitMqBookingPublisher publisher,
             ILoggerFactory loggerFactory,
             HttpContext httpContext) =>
-            HandleCreateBookingAsync(request, store, grpcGateway, processor, loggerFactory.CreateLogger("BookingEndpoints"), httpContext, "/api/bookings"));
+            HandleCreateBookingAsync(request, store, grpcGateway, publisher, loggerFactory.CreateLogger("BookingEndpoints"), httpContext, "/api/bookings"));
 
         app.MapGet("/bookings/{id:guid}", GetBookingById);
         app.MapGet("/api/bookings/{id:guid}", GetBookingById);
@@ -80,7 +85,7 @@ public static class BookingEndpoints
         CreateBookingRequest request,
         InMemoryBookingStore store,
         GrpcBookingValidationGateway grpcGateway,
-        BookingProcessingService processor,
+        RabbitMqBookingPublisher publisher,
         ILogger logger,
         HttpContext httpContext,
         string baseRoute)
@@ -102,8 +107,9 @@ public static class BookingEndpoints
         }
 
         var normalizedUserId = request.UserId.Trim();
+        var priority = Math.Clamp(request.Priority <= 0 ? 1 : request.Priority, 1, 5);
 
-        // Gọi dịch vụ nội bộ gRPC để kiểm tra chính sách đặt vé và tính tổng chi phí (Chapter 05)
+        // 1. Gọi dịch vụ nội bộ gRPC để kiểm tra chính sách đặt vé và tính tổng chi phí (Chapter 05)
         var validationResult = await grpcGateway.ValidateAndPriceBookingAsync(
             new ValidateBookingRequest
             {
@@ -133,6 +139,7 @@ public static class BookingEndpoints
             return Results.BadRequest(new ApiError(reply.ReasonCode, reply.Message));
         }
 
+        // 2. Tạo yêu cầu đặt vé với trạng thái ban đầu là Pending (Chức năng 3 - Đề tài 03)
         var now = DateTimeOffset.UtcNow;
         var booking = new BookingDto(
             Id: Guid.NewGuid(),
@@ -148,12 +155,34 @@ public static class BookingEndpoints
 
         store.AddBooking(booking);
 
+        // 3. Đưa công việc xác nhận vé vào hàng đợi RabbitMQ cho Worker xử lý bất đồng bộ (Chapter 06)
+        var job = new BookingJobMessage(
+            BookingId: booking.Id,
+            EventId: booking.EventId,
+            EventTitle: booking.EventTitle,
+            UserId: booking.UserId,
+            Quantity: booking.Quantity,
+            AvailableTicketsSnapshot: ev.AvailableTickets,
+            TotalPrice: booking.TotalPrice,
+            ValidationReference: reply.ValidationReference,
+            Priority: priority,
+            CreatedAt: now
+        );
+
+        var (published, publishError) = await publisher.TryPublishBookingJobAsync(job, httpContext.RequestAborted);
+        if (!published)
+        {
+            store.RemoveBooking(booking.Id);
+            return Results.Json(
+                new ApiError("RABBITMQ_UNAVAILABLE", publishError ?? "Không thể gửi yêu cầu vào hàng đợi RabbitMQ."),
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+
         logger.LogInformation(
-            "Đã tiếp nhận yêu cầu đặt vé: BookingId={BookingId}, EventId={EventId}, UserId={UserId}, TotalPrice={TotalPrice}, GrpcRef={ValidationReference}, Status=Pending",
-            booking.Id, booking.EventId, booking.UserId, booking.TotalPrice, reply.ValidationReference);
+            "Đã tiếp nhận yêu cầu đặt vé và gửi vào RabbitMQ: BookingId={BookingId}, EventId={EventId}, UserId={UserId}, TotalPrice={TotalPrice}, Priority={Priority}, Status=Pending",
+            booking.Id, booking.EventId, booking.UserId, booking.TotalPrice, priority);
 
-        processor.EnqueueProcessing(booking.Id);
-
-        return Results.Created($"{baseRoute}/{booking.Id}", booking);
+        // Trả về 202 Accepted: hệ thống đã tiếp nhận và đưa vào hàng đợi xử lý nền (Chapter 06)
+        return Results.Accepted($"{baseRoute}/{booking.Id}", booking);
     }
 }

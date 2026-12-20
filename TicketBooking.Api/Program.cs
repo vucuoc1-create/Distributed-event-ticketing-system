@@ -9,9 +9,11 @@ using TicketBooking.Grpc;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Tách cấu hình URL và timeout gRPC khỏi mã nguồn (đọc từ appsettings / biến môi trường)
+// Tách cấu hình gRPC & RabbitMQ khỏi mã nguồn (đọc từ appsettings / biến môi trường)
 builder.Services.Configure<GrpcClientOptions>(
     builder.Configuration.GetSection(GrpcClientOptions.SectionName));
+builder.Services.Configure<RabbitMqOptions>(
+    builder.Configuration.GetSection(RabbitMqOptions.SectionName));
 
 // Đăng ký kênh và client stub gRPC sinh từ booking_validation.proto (Chapter 05)
 builder.Services.AddSingleton(provider =>
@@ -24,15 +26,18 @@ builder.Services.AddSingleton(provider =>
         provider.GetRequiredService<GrpcChannel>()));
 builder.Services.AddSingleton<GrpcBookingValidationGateway>();
 
-// Đăng ký kho dữ liệu, bộ xử lý nền, SignalR (Chapter 03) và GraphQL (Chapter 04)
+// Đăng ký Producer RabbitMQ dùng chung IConnection lâu dài (Chapter 06)
+builder.Services.AddSingleton<RabbitMqBookingPublisher>();
+
+// Đăng ký kho dữ liệu, SignalR (Chapter 03) và GraphQL (Chapter 04)
 builder.Services.AddSingleton<InMemoryBookingStore>();
-builder.Services.AddSingleton<BookingProcessingService>();
 builder.Services.AddSingleton<TicketGraphqlExecutor>();
 builder.Services.AddSignalR();
 
 var app = builder.Build();
 
 app.MapTicketBookingEndpoints();
+app.MapInternalBookingEndpoints();
 app.MapGraphqlEndpoints();
 app.MapHub<TicketHub>("/hubs/tickets");
 app.MapHub<TicketHub>("/hubs/bookings");

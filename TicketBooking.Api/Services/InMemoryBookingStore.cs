@@ -95,6 +95,21 @@ public sealed class InMemoryBookingStore
         }
     }
 
+    public bool RemoveBooking(Guid bookingId)
+    {
+        lock (_stateLock)
+        {
+            var index = _bookings.FindIndex(b => b.Id == bookingId);
+            if (index < 0)
+            {
+                return false;
+            }
+
+            _bookings.RemoveAt(index);
+            return true;
+        }
+    }
+
     public BookingDto? UpdateBookingStatus(Guid bookingId, string newStatus, DateTimeOffset updatedAt)
     {
         lock (_stateLock)
