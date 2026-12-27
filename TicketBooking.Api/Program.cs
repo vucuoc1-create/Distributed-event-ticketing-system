@@ -6,6 +6,8 @@ using TicketBooking.Api.Hubs;
 using TicketBooking.Api.Options;
 using TicketBooking.Api.Services;
 using TicketBooking.Grpc;
+using TicketBooking.Messaging.Options;
+using TicketBooking.Messaging.RabbitMq;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -26,8 +28,11 @@ builder.Services.AddSingleton(provider =>
         provider.GetRequiredService<GrpcChannel>()));
 builder.Services.AddSingleton<GrpcBookingValidationGateway>();
 
-// Đăng ký Producer RabbitMQ dùng chung IConnection lâu dài (Chapter 06)
+// Đăng ký hạ tầng RabbitMQ (Chapter 06 & 07): Producer + Subscriber cập nhật trạng thái nội bộ
+builder.Services.AddSingleton<RabbitMqConnectionProvider>();
+builder.Services.AddSingleton<RabbitMqTopicEventPublisher>();
 builder.Services.AddSingleton<RabbitMqBookingPublisher>();
+builder.Services.AddHostedService<RabbitMqBookingEventsSubscriber>();
 
 // Đăng ký kho dữ liệu, SignalR (Chapter 03) và GraphQL (Chapter 04)
 builder.Services.AddSingleton<InMemoryBookingStore>();
@@ -37,7 +42,6 @@ builder.Services.AddSignalR();
 var app = builder.Build();
 
 app.MapTicketBookingEndpoints();
-app.MapInternalBookingEndpoints();
 app.MapGraphqlEndpoints();
 app.MapHub<TicketHub>("/hubs/tickets");
 app.MapHub<TicketHub>("/hubs/bookings");

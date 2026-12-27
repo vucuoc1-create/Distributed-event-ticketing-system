@@ -7,33 +7,40 @@ using TicketBooking.Client.Models;
 var apiBaseUrl = Environment.GetEnvironmentVariable("API_BASE_URL")
     ?? (args.Length > 0 ? args[0].TrimEnd('/') : "http://localhost:5000");
 
-Console.WriteLine("==========================================================================================");
-Console.WriteLine("  HỆ THỐNG ĐẶT VÉ SỰ KIỆN PHÂN TÁN - CONSOLE CLIENT (CHAPTER 06)                          ");
-Console.WriteLine("  REST (CH.02) + SIGNALR (CH.03) + GRAPHQL (CH.04) + GRPC (CH.05) + RABBITMQ WORKER (CH.06)");
-Console.WriteLine("==========================================================================================");
-Console.WriteLine($"Kết nối tới Ticket API tại: {apiBaseUrl}\n");
+var notificationApiUrl = Environment.GetEnvironmentVariable("NOTIFICATION_API_URL")
+    ?? (args.Length > 1 ? args[1].TrimEnd('/') : "http://localhost:5300");
 
-using var http = new HttpClient
-{
-    BaseAddress = new Uri(apiBaseUrl)
-};
+var analyticsApiUrl = Environment.GetEnvironmentVariable("ANALYTICS_API_URL")
+    ?? (args.Length > 2 ? args[2].TrimEnd('/') : "http://localhost:5400");
+
+Console.WriteLine("==========================================================================================");
+Console.WriteLine("  HỆ THỐNG ĐẶT VÉ SỰ KIỆN PHÂN TÁN - CONSOLE CLIENT (CHAPTER 07)                          ");
+Console.WriteLine("  REST (CH.02) + GRAPHQL (CH.04) + GRPC (CH.05) + RABBITMQ WORKER (CH.06) + PUB/SUB (CH.07)");
+Console.WriteLine("==========================================================================================");
+Console.WriteLine($"Ticket API       : {apiBaseUrl}");
+Console.WriteLine($"Notification API : {notificationApiUrl}");
+Console.WriteLine($"Analytics API    : {analyticsApiUrl}\n");
+
+using var http = new HttpClient { BaseAddress = new Uri(apiBaseUrl) };
+using var notificationHttp = new HttpClient { BaseAddress = new Uri(notificationApiUrl) };
+using var analyticsHttp = new HttpClient { BaseAddress = new Uri(analyticsApiUrl) };
 
 // -------------------------------------------------------------
-// [BƯỚC 1] Thiết lập kết nối SignalR Hub (Chapter 03)
+// [BƯỚC 1] Kết nối SignalR Hub tại dịch vụ NotificationApi (Chapter 07)
 // -------------------------------------------------------------
-Console.WriteLine("[BƯỚC 1] Khởi tạo kết nối SignalR Hub...");
-var hubUrl = $"{apiBaseUrl}/hubs/tickets";
+Console.WriteLine("[BƯỚC 1] Khởi tạo kết nối SignalR Hub tới NotificationApi...");
+var hubUrl = $"{notificationApiUrl}/hubs/notifications";
 
 await using var hubConnection = new HubConnectionBuilder()
     .WithUrl(hubUrl)
     .WithAutomaticReconnect()
     .Build();
 
-var finalNotificationTcs = new TaskCompletionSource<BookingStatusMessage>();
+var finalNotificationTcs = new TaskCompletionSource<BookingNotificationDto>();
 
-hubConnection.On<BookingStatusMessage>("BookingStatusChanged", message =>
+hubConnection.On<BookingNotificationDto>("BookingNotification", message =>
 {
-    Console.WriteLine($"\n  >>> [SIGNALR PUSH NHẬN ĐƯỢC lúc {message.UpdatedAt.ToLocalTime():HH:mm:ss}]");
+    Console.WriteLine($"\n  >>> [SIGNALR PUSH TỪ NOTIFICATION.API lúc {message.UpdatedAt.ToLocalTime():HH:mm:ss}]");
     Console.WriteLine($"      Mã Đơn: {message.BookingId}");
     Console.WriteLine($"      Trạng thái mới: [{message.Status.ToUpper()}]");
     Console.WriteLine($"      Nội dung: {message.Message}\n");
@@ -64,9 +71,11 @@ hubConnection.Closed += error =>
 
 try
 {
-    await WaitForApiReadyAsync(http);
+    await WaitForServiceReadyAsync(http, "TicketBooking.Api");
+    await WaitForServiceReadyAsync(notificationHttp, "TicketBooking.NotificationApi");
+
     await hubConnection.StartAsync();
-    Console.WriteLine($" -> Đã kết nối thành công tới SignalR Hub: {hubUrl}\n");
+    Console.WriteLine($" -> Đã kết nối thành công tới Notification Hub: {hubUrl}\n");
 
     // -------------------------------------------------------------
     // [BƯỚC 2] Tra cứu danh sách sự kiện qua REST API (GET /events)
@@ -86,7 +95,7 @@ try
     Console.WriteLine();
 
     // -------------------------------------------------------------
-    // [BƯỚC 3] Tạo đơn đặt vé qua REST API (POST /bookings -> 202 Accepted + RabbitMQ)
+    // [BƯỚC 3] Tạo đơn đặt vé qua REST API (POST /bookings -> 202 Accepted)
     // -------------------------------------------------------------
     var targetEvent = events.First(e => e.AvailableTickets > 0);
     const string currentUserId = "USER_SV001";
@@ -115,9 +124,9 @@ try
     Console.WriteLine($" -> Đã tạo đơn [{createdBooking.Id}] | Trạng thái: [{createdBooking.Status}] | Tổng tiền (gRPC tính gồm phí 5%): {createdBooking.TotalPrice:N0} VND\n");
 
     // -------------------------------------------------------------
-    // [BƯỚC 4] Theo dõi đơn đặt vé qua SignalR Group và chờ xác nhận
+    // [BƯỚC 4] Theo dõi thông báo sự kiện qua SignalR tại NotificationApi
     // -------------------------------------------------------------
-    Console.WriteLine("[BƯỚC 4] Tham gia nhóm SignalR (WatchBooking) và chờ xử lý bất đồng bộ...");
+    Console.WriteLine("[BƯỚC 4] Đăng ký WatchBooking và chờ sự kiện từ Worker -> Event Bus -> NotificationApi -> SignalR...");
     await hubConnection.InvokeAsync("WatchBooking", createdBooking.Id.ToString());
 
     var completedTask = await Task.WhenAny(
@@ -131,15 +140,15 @@ try
     else
     {
         var finalResult = await finalNotificationTcs.Task;
-        Console.WriteLine($" -> Kết thúc xử lý thời gian thực với trạng thái: [{finalResult.Status}]\n");
+        Console.WriteLine($" -> Kết thúc xử lý hướng sự kiện với trạng thái: [{finalResult.Status}]\n");
     }
 
     // -------------------------------------------------------------
     // [BƯỚC 5] Đồng bộ trạng thái qua REST API (GET /bookings/{id})
     // -------------------------------------------------------------
-    Console.WriteLine($"[BƯỚC 5] Kiểm chứng dữ liệu qua REST (GET /bookings/{createdBooking.Id})...");
+    Console.WriteLine($"[BƯỚC 5] Kiểm chứng trạng thái đồng bộ trên TicketBooking.Api (GET /bookings/{createdBooking.Id})...");
     var latestBooking = await http.GetFromJsonAsync<BookingDto>($"/bookings/{createdBooking.Id}");
-    Console.WriteLine($" -> Trạng thái xác thực qua REST: [{latestBooking?.Status}]\n");
+    Console.WriteLine($" -> Trạng thái trên TicketBooking.Api: [{latestBooking?.Status}]\n");
 
     // -------------------------------------------------------------
     // [BƯỚC 6] Truy vấn dữ liệu linh hoạt bằng GraphQL (Chapter 04)
@@ -148,7 +157,6 @@ try
     Console.WriteLine("  [BƯỚC 6] TRUY VẤN DỮ LIỆU LINH HOẠT VỚI GRAPHQL (POST /graphql)          ");
     Console.WriteLine("============================================================================");
 
-    // 6.1. Truy vấn rút gọn cho màn hình di động (chỉ lấy id, title, availableTickets - tránh Over-fetching)
     var compactEventsQuery = """
         query {
           events {
@@ -163,7 +171,6 @@ try
         "6.1. Truy vấn rút gọn cho màn hình Mobile (tránh Over-fetching)",
         compactEventsQuery);
 
-    // 6.2. Truy vấn lồng nhau cho Dashboard Ban tổ chức (1 round-trip lấy cả Event + danh sách Booking - tránh Under-fetching)
     var organizerDashboardQuery = $$"""
         query {
           event(id: {{targetEvent.Id}}) {
@@ -186,7 +193,6 @@ try
         "6.2. Truy vấn lồng nhau cho Dashboard (1 request lấy Event + Bookings - tránh Under-fetching)",
         organizerDashboardQuery);
 
-    // 6.3. Truy vấn danh sách vé của người dùng với tham số userId và chọn trường cần thiết
     var userBookingsQuery = $$"""
         query {
           bookings(userId: "{{currentUserId}}") {
@@ -202,7 +208,6 @@ try
         $"6.3. Truy vấn lịch sử đặt vé của '{currentUserId}' theo tham số userId",
         userBookingsQuery);
 
-    // 6.4. Truy vấn yêu cầu trường không tồn tại trong lược đồ để quan sát lỗi 400 Bad Request
     var invalidFieldQuery = """
         query {
           events {
@@ -217,9 +222,9 @@ try
         invalidFieldQuery);
 
     // -------------------------------------------------------------
-    // [BƯỚC 7] Kiểm thử cơ chế phản hồi lỗi chuẩn RESTful (400 & 404)
+    // [BƯỚC 7] Kiểm thử cơ chế phản hồi lỗi chuẩn RESTful + gRPC
     // -------------------------------------------------------------
-    Console.WriteLine("\n[BƯỚC 7] Kiểm thử cơ chế phản hồi lỗi chuẩn RESTful...");
+    Console.WriteLine("\n[BƯỚC 7] Kiểm thử cơ chế phản hồi lỗi chuẩn RESTful & gRPC...");
     Console.WriteLine(" -> Test 1: Đặt vé sự kiện không tồn tại (ID = 9999)...");
     var notFoundResp = await http.PostAsJsonAsync("/bookings", new CreateBookingRequest(9999, currentUserId, 1));
     await PrintApiErrorAsync(notFoundResp);
@@ -232,19 +237,43 @@ try
     var policyRejectedResp = await http.PostAsJsonAsync("/bookings", new CreateBookingRequest(targetEvent.Id, currentUserId, 15));
     await PrintApiErrorAsync(policyRejectedResp);
 
-    Console.WriteLine("\n[HOÀN TẤT] Toàn bộ luồng REST + SignalR + GraphQL + gRPC + RabbitMQ Worker (Chapter 06) đã chạy thành công!");
+    // -------------------------------------------------------------
+    // [BƯỚC 8] Kiểm chứng các dịch vụ Subscriber độc lập (NotificationApi & Analytics)
+    // -------------------------------------------------------------
+    Console.WriteLine("\n============================================================================");
+    Console.WriteLine("  [BƯỚC 8] KIỂM CHỨNG CÁC SUBSCRIBER ĐỘC LẬP TRÊN EVENT BUS (CHAPTER 07)   ");
+    Console.WriteLine("============================================================================");
+
+    var notifications = await notificationHttp.GetFromJsonAsync<List<BookingNotificationDto>>(
+        $"/api/bookings/{createdBooking.Id}/notifications");
+    Console.WriteLine($" -> NotificationApi đã ghi nhận {notifications?.Count ?? 0} thông báo cho đơn {createdBooking.Id}.");
+
+    try
+    {
+        var summary = await analyticsHttp.GetFromJsonAsync<AnalyticsSummaryDto>("/analytics/summary");
+        if (summary is not null)
+        {
+            Console.WriteLine($" -> AnalyticsApi: Tổng sự kiện={summary.TotalEventsReceived}, Created={summary.BookingCreatedCount}, Processing={summary.BookingProcessingCount}, Confirmed={summary.BookingConfirmedCount}, Vé đã xác nhận={summary.ConfirmedTicketsTotal}, Doanh thu={summary.ConfirmedRevenueTotal:N0} VND.");
+        }
+    }
+    catch (HttpRequestException ex)
+    {
+        Console.WriteLine($" -> AnalyticsApi chưa phản hồi: {ex.Message}");
+    }
+
+    Console.WriteLine("\n[HOÀN TẤT] Toàn bộ luồng hướng sự kiện & Pub/Sub (Chapter 07) đã chạy thành công!");
 }
 catch (HttpRequestException ex)
 {
-    Console.WriteLine($"\n[LỖI KẾT NỐI MẠNG] Không thể kết nối tới {apiBaseUrl}: {ex.Message}");
-    Console.WriteLine("Gợi ý: Hãy khởi chạy TicketBooking.Api trước khi chạy Client.");
+    Console.WriteLine($"\n[LỖI KẾT NỐI MẠNG] Không thể kết nối dịch vụ: {ex.Message}");
+    Console.WriteLine("Gợi ý: Hãy khởi chạy RabbitMQ, GrpcService, Api, Worker, NotificationApi và Analytics trước khi chạy Client.");
 }
 catch (Exception ex)
 {
     Console.WriteLine($"\n[LỖI]: {ex.Message}");
 }
 
-static async Task WaitForApiReadyAsync(HttpClient http)
+static async Task WaitForServiceReadyAsync(HttpClient http, string serviceName)
 {
     for (var attempt = 1; attempt <= 15; attempt++)
     {
@@ -258,11 +287,13 @@ static async Task WaitForApiReadyAsync(HttpClient http)
         }
         catch (HttpRequestException) when (attempt < 15)
         {
-            // Chờ API khởi động trong Docker Compose
+            // Chờ dịch vụ khởi động trong Docker Compose
         }
 
         await Task.Delay(TimeSpan.FromSeconds(1));
     }
+
+    Console.WriteLine($"[Cảnh báo] {serviceName} chưa sẵn sàng sau 15 giây chờ.");
 }
 
 static async Task SendGraphqlQueryAsync(HttpClient http, string title, string query)

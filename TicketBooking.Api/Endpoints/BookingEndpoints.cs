@@ -4,6 +4,7 @@ using TicketBooking.Api.Options;
 using TicketBooking.Api.Services;
 using TicketBooking.Contracts.Messaging;
 using TicketBooking.Grpc;
+using TicketBooking.Messaging.Options;
 
 namespace TicketBooking.Api.Endpoints;
 
@@ -18,13 +19,14 @@ public static class BookingEndpoints
             service = "TicketBooking.Api",
             status = "running",
             version = "1.0.0",
-            chapter = "Chapter 06 - Asynchronous Queue Processing with RabbitMQ & Worker",
+            chapter = "Chapter 07 - Event-Driven Architecture & Pub/Sub with RabbitMQ",
             signalRHub = "/hubs/tickets",
             graphqlEndpoint = "/graphql",
             graphqlSchemaEndpoint = "/graphql/schema",
             grpcValidationTarget = grpcOptions.Value.BookingValidationUrl,
             rabbitMqHost = rabbitMqOptions.Value.HostName,
             rabbitMqQueue = rabbitMqOptions.Value.QueueName,
+            rabbitMqEventsExchange = rabbitMqOptions.Value.EventsExchange,
             timestamp = DateTimeOffset.UtcNow
         }));
 
@@ -109,7 +111,7 @@ public static class BookingEndpoints
         var normalizedUserId = request.UserId.Trim();
         var priority = Math.Clamp(request.Priority <= 0 ? 1 : request.Priority, 1, 5);
 
-        // 1. Gọi dịch vụ nội bộ gRPC để kiểm tra chính sách đặt vé và tính tổng chi phí (Chapter 05)
+        // 1. Gọi dịch vụ nội bộ gRPC để kiểm tra chính sách và tính tổng chi phí (Chapter 05)
         var validationResult = await grpcGateway.ValidateAndPriceBookingAsync(
             new ValidateBookingRequest
             {
@@ -139,7 +141,7 @@ public static class BookingEndpoints
             return Results.BadRequest(new ApiError(reply.ReasonCode, reply.Message));
         }
 
-        // 2. Tạo yêu cầu đặt vé với trạng thái ban đầu là Pending (Chức năng 3 - Đề tài 03)
+        // 2. Tạo yêu cầu đặt vé với trạng thái ban đầu là Pending
         var now = DateTimeOffset.UtcNow;
         var booking = new BookingDto(
             Id: Guid.NewGuid(),
@@ -155,7 +157,7 @@ public static class BookingEndpoints
 
         store.AddBooking(booking);
 
-        // 3. Đưa công việc xác nhận vé vào hàng đợi RabbitMQ cho Worker xử lý bất đồng bộ (Chapter 06)
+        // 3. Gửi công việc vào hàng đợi Worker (Chapter 06) + phát sự kiện BookingCreated lên Event Bus (Chapter 07)
         var job = new BookingJobMessage(
             BookingId: booking.Id,
             EventId: booking.EventId,
@@ -169,7 +171,27 @@ public static class BookingEndpoints
             CreatedAt: now
         );
 
-        var (published, publishError) = await publisher.TryPublishBookingJobAsync(job, httpContext.RequestAborted);
+        var createdEvent = new BookingLifecycleEvent(
+            MessageEventId: Guid.NewGuid(),
+            EventType: "BookingCreated",
+            Version: 1,
+            BookingId: booking.Id,
+            TicketEventId: booking.EventId,
+            EventTitle: booking.EventTitle,
+            UserId: booking.UserId,
+            Quantity: booking.Quantity,
+            TotalPrice: booking.TotalPrice,
+            Status: booking.Status,
+            Message: $"Đơn đặt vé {booking.Id} đã được tiếp nhận và đưa vào hàng đợi xử lý.",
+            OccurredAt: now,
+            SourceService: "TicketBooking.Api"
+        );
+
+        var (published, publishError) = await publisher.TryPublishBookingCreatedAsync(
+            job,
+            createdEvent,
+            httpContext.RequestAborted);
+
         if (!published)
         {
             store.RemoveBooking(booking.Id);
@@ -179,10 +201,9 @@ public static class BookingEndpoints
         }
 
         logger.LogInformation(
-            "Đã tiếp nhận yêu cầu đặt vé và gửi vào RabbitMQ: BookingId={BookingId}, EventId={EventId}, UserId={UserId}, TotalPrice={TotalPrice}, Priority={Priority}, Status=Pending",
+            "Đã tiếp nhận yêu cầu đặt vé: BookingId={BookingId}, EventId={EventId}, UserId={UserId}, TotalPrice={TotalPrice}, Priority={Priority}, Status=Pending",
             booking.Id, booking.EventId, booking.UserId, booking.TotalPrice, priority);
 
-        // Trả về 202 Accepted: hệ thống đã tiếp nhận và đưa vào hàng đợi xử lý nền (Chapter 06)
         return Results.Accepted($"{baseRoute}/{booking.Id}", booking);
     }
 }

@@ -32,11 +32,27 @@ public sealed record BookingDto(
     DateTimeOffset UpdatedAt
 );
 
-public sealed record BookingStatusMessage(
+public sealed record BookingNotificationDto(
     Guid BookingId,
+    int TicketEventId,
+    string EventTitle,
+    string UserId,
+    int Quantity,
+    decimal TotalPrice,
     string Status,
     string Message,
     DateTimeOffset UpdatedAt
+);
+
+public sealed record AnalyticsSummaryDto(
+    int TotalEventsReceived,
+    int BookingCreatedCount,
+    int BookingProcessingCount,
+    int BookingConfirmedCount,
+    int BookingRejectedCount,
+    int ConfirmedTicketsTotal,
+    decimal ConfirmedRevenueTotal,
+    DateTimeOffset? LastEventAt
 );
 
 public sealed record GraphqlRequest(

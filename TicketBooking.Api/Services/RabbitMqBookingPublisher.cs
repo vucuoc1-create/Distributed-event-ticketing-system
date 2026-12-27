@@ -1,44 +1,45 @@
 using System.Text;
 using System.Text.Json;
-using Microsoft.Extensions.Options;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Exceptions;
-using TicketBooking.Api.Options;
 using TicketBooking.Contracts.Messaging;
+using TicketBooking.Messaging.RabbitMq;
 
 namespace TicketBooking.Api.Services;
 
 /// <summary>
-/// Quản lý kết nối RabbitMQ dùng lâu dài (IConnection) và xuất bản thông điệp công việc đặt vé (Chapter 06).
+/// Xuất bản công việc vào hàng đợi Worker (Chapter 06) và phát sự kiện BookingCreated lên Topic Exchange (Chapter 07).
 /// </summary>
-public sealed class RabbitMqBookingPublisher : IAsyncDisposable
+public sealed class RabbitMqBookingPublisher
 {
-    private readonly RabbitMqOptions _options;
+    private readonly RabbitMqConnectionProvider _connectionProvider;
+    private readonly RabbitMqTopicEventPublisher _eventPublisher;
     private readonly ILogger<RabbitMqBookingPublisher> _logger;
-    private readonly SemaphoreSlim _connectionLock = new(1, 1);
-    private IConnection? _connection;
 
     public RabbitMqBookingPublisher(
-        IOptions<RabbitMqOptions> options,
+        RabbitMqConnectionProvider connectionProvider,
+        RabbitMqTopicEventPublisher eventPublisher,
         ILogger<RabbitMqBookingPublisher> logger)
     {
-        _options = options.Value;
+        _connectionProvider = connectionProvider;
+        _eventPublisher = eventPublisher;
         _logger = logger;
     }
 
-    public async Task<(bool Success, string? ErrorMessage)> TryPublishBookingJobAsync(
+    public async Task<(bool Success, string? ErrorMessage)> TryPublishBookingCreatedAsync(
         BookingJobMessage job,
+        BookingLifecycleEvent createdEvent,
         CancellationToken cancellationToken)
     {
         try
         {
-            var connection = await GetOrCreateConnectionAsync(cancellationToken);
-
-            // Tạo kênh ngắn hạn cho thao tác publish (tái sử dụng IConnection lâu dài)
+            var connection = await _connectionProvider.GetOrCreateConnectionAsync(cancellationToken);
             await using var channel = await connection.CreateChannelAsync(cancellationToken: cancellationToken);
 
+            var queueName = _connectionProvider.Options.QueueName;
+
             await channel.QueueDeclareAsync(
-                queue: _options.QueueName,
+                queue: queueName,
                 durable: true,
                 exclusive: false,
                 autoDelete: false,
@@ -50,20 +51,28 @@ public sealed class RabbitMqBookingPublisher : IAsyncDisposable
             {
                 ContentType = "application/json",
                 MessageId = job.BookingId.ToString("D"),
+                Type = nameof(BookingJobMessage),
                 Persistent = true
             };
 
             await channel.BasicPublishAsync(
                 exchange: string.Empty,
-                routingKey: _options.QueueName,
+                routingKey: queueName,
                 mandatory: false,
                 basicProperties: properties,
                 body: payload,
                 cancellationToken: cancellationToken);
 
+            // Phát sự kiện BookingCreated lên Topic Exchange cho các subscriber (vd: Analytics)
+            await _eventPublisher.PublishLifecycleEventAsync(
+                channel,
+                MessagingNames.BookingCreatedRoutingKey,
+                createdEvent,
+                cancellationToken);
+
             _logger.LogInformation(
-                "[RabbitMQ Producer] Đã đưa Booking={BookingId} vào hàng đợi '{Queue}' (Priority={Priority}, Persistent=true).",
-                job.BookingId, _options.QueueName, job.Priority);
+                "[RabbitMQ Producer] Đã đẩy job vào '{Queue}' và phát sự kiện '{RoutingKey}' cho Booking={BookingId}.",
+                queueName, MessagingNames.BookingCreatedRoutingKey, job.BookingId);
 
             return (true, null);
         }
@@ -71,7 +80,7 @@ public sealed class RabbitMqBookingPublisher : IAsyncDisposable
         {
             _logger.LogWarning(ex,
                 "[RabbitMQ Producer] Không thể kết nối RabbitMQ tại {Host}:{Port}.",
-                _options.HostName, _options.Port);
+                _connectionProvider.Options.HostName, _connectionProvider.Options.Port);
             return (false, "Hàng đợi RabbitMQ tạm thời không khả dụng. Vui lòng thử lại sau.");
         }
         catch (Exception ex) when (ex is OperationInterruptedException or TimeoutException or IOException)
@@ -79,62 +88,7 @@ public sealed class RabbitMqBookingPublisher : IAsyncDisposable
             _logger.LogWarning(ex,
                 "[RabbitMQ Producer] Lỗi giao tiếp RabbitMQ khi gửi Booking={BookingId}.",
                 job.BookingId);
-            return (false, "Không thể gửi yêu cầu đặt vé vào hàng đợi RabbitMQ.");
+            return (false, "Không thể gửi yêu cầu đặt vé vào RabbitMQ.");
         }
-    }
-
-    private async Task<IConnection> GetOrCreateConnectionAsync(CancellationToken cancellationToken)
-    {
-        if (_connection is { IsOpen: true })
-        {
-            return _connection;
-        }
-
-        await _connectionLock.WaitAsync(cancellationToken);
-        try
-        {
-            if (_connection is { IsOpen: true })
-            {
-                return _connection;
-            }
-
-            if (_connection is not null)
-            {
-                await _connection.DisposeAsync();
-                _connection = null;
-            }
-
-            var factory = new ConnectionFactory
-            {
-                HostName = _options.HostName,
-                Port = _options.Port,
-                UserName = _options.UserName,
-                Password = _options.Password,
-                VirtualHost = _options.VirtualHost,
-                AutomaticRecoveryEnabled = true,
-                NetworkRecoveryInterval = TimeSpan.FromSeconds(Math.Max(1, _options.NetworkRecoveryIntervalSeconds))
-            };
-
-            _connection = await factory.CreateConnectionAsync(cancellationToken);
-            _logger.LogInformation(
-                "[RabbitMQ Producer] Đã thiết lập IConnection tới {Host}:{Port} (AutomaticRecovery=true).",
-                _options.HostName, _options.Port);
-
-            return _connection;
-        }
-        finally
-        {
-            _connectionLock.Release();
-        }
-    }
-
-    public async ValueTask DisposeAsync()
-    {
-        if (_connection is not null)
-        {
-            await _connection.DisposeAsync();
-            _connection = null;
-        }
-        _connectionLock.Dispose();
     }
 }

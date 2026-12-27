@@ -72,6 +72,42 @@ services:
     networks:
       - ticket-network
 
+  ticket-notification:
+    build:
+      context: .
+      dockerfile: TicketBooking.NotificationApi/Dockerfile
+    container_name: ticket-notification
+    ports:
+      - "5300:8080"
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - ASPNETCORE_URLS=http://+:8080
+      - RabbitMq__HostName=ticket-rabbitmq
+      - RabbitMq__Port=5672
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - ticket-network
+
+  ticket-analytics:
+    build:
+      context: .
+      dockerfile: TicketBooking.Analytics/Dockerfile
+    container_name: ticket-analytics
+    ports:
+      - "5400:8080"
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - ASPNETCORE_URLS=http://+:8080
+      - RabbitMq__HostName=ticket-rabbitmq
+      - RabbitMq__Port=5672
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - ticket-network
+
   ticket-client:
     build:
       context: .
@@ -79,9 +115,13 @@ services:
     container_name: ticket-client
     environment:
       - API_BASE_URL=http://ticket-api:8080
+      - NOTIFICATION_API_URL=http://ticket-notification:8080
+      - ANALYTICS_API_URL=http://ticket-analytics:8080
     depends_on:
       - ticket-api
       - ticket-worker
+      - ticket-notification
+      - ticket-analytics
     networks:
       - ticket-network
 

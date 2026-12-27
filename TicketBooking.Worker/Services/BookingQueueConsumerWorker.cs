@@ -9,33 +9,40 @@ using RabbitMQ.Client.Events;
 using RabbitMQ.Client.Exceptions;
 using TicketBooking.Contracts.Messaging;
 using TicketBooking.Grpc;
+using TicketBooking.Messaging.Options;
+using TicketBooking.Messaging.RabbitMq;
 using TicketBooking.Worker.Options;
 
 namespace TicketBooking.Worker.Services;
 
 /// <summary>
-/// Dịch vụ xử lý nền lắng nghe hàng đợi RabbitMQ với manual ACK (autoAck: false),
-/// gọi xác thực nội bộ qua gRPC và đồng bộ trạng thái về TicketBooking.Api.
+/// Worker tiêu thụ công việc từ hàng đợi (Chapter 06), xác thực gRPC (Chapter 05)
+/// và phát sự kiện vòng đời lên Topic Exchange để các subscriber phản ứng độc lập (Chapter 07).
 /// </summary>
 public sealed class BookingQueueConsumerWorker : BackgroundService
 {
-    private readonly RabbitMqWorkerOptions _rabbitOptions;
+    private const string ServiceIdentity = "TicketBooking.Worker";
+
+    private readonly RabbitMqOptions _rabbitOptions;
     private readonly WorkerServiceOptions _workerOptions;
-    private readonly BookingApiSyncClient _apiSyncClient;
+    private readonly BookingApiReadClient _apiReadClient;
     private readonly BookingValidationService.BookingValidationServiceClient _grpcClient;
+    private readonly RabbitMqTopicEventPublisher _eventPublisher;
     private readonly ILogger<BookingQueueConsumerWorker> _logger;
 
     public BookingQueueConsumerWorker(
-        IOptions<RabbitMqWorkerOptions> rabbitOptions,
+        IOptions<RabbitMqOptions> rabbitOptions,
         IOptions<WorkerServiceOptions> workerOptions,
-        BookingApiSyncClient apiSyncClient,
+        BookingApiReadClient apiReadClient,
         BookingValidationService.BookingValidationServiceClient grpcClient,
+        RabbitMqTopicEventPublisher eventPublisher,
         ILogger<BookingQueueConsumerWorker> logger)
     {
         _rabbitOptions = rabbitOptions.Value;
         _workerOptions = workerOptions.Value;
-        _apiSyncClient = apiSyncClient;
+        _apiReadClient = apiReadClient;
         _grpcClient = grpcClient;
+        _eventPublisher = eventPublisher;
         _logger = logger;
     }
 
@@ -98,7 +105,14 @@ public sealed class BookingQueueConsumerWorker : BackgroundService
             arguments: null,
             cancellationToken: stoppingToken);
 
-        // Phân phối công việc công bằng khi chạy nhiều Worker cạnh tranh (Competing Consumers)
+        await channel.ExchangeDeclareAsync(
+            exchange: _rabbitOptions.EventsExchange,
+            type: ExchangeType.Topic,
+            durable: true,
+            autoDelete: false,
+            arguments: null,
+            cancellationToken: stoppingToken);
+
         await channel.BasicQosAsync(
             prefetchSize: 0,
             prefetchCount: Math.Max((ushort)1, _workerOptions.PrefetchCount),
@@ -116,7 +130,7 @@ public sealed class BookingQueueConsumerWorker : BackgroundService
         var consumer = new AsyncEventingBasicConsumer(channel);
         consumer.ReceivedAsync += async (_, eventArgs) =>
         {
-            await HandleMessageAsync(channel, eventArgs, stoppingToken);
+            await HandleJobAsync(channel, eventArgs, stoppingToken);
         };
 
         await channel.BasicConsumeAsync(
@@ -126,14 +140,14 @@ public sealed class BookingQueueConsumerWorker : BackgroundService
             cancellationToken: stoppingToken);
 
         _logger.LogInformation(
-            "[RabbitMQ Worker] Đang lắng nghe hàng đợi '{Queue}' tại {Host}:{Port} (autoAck=false, prefetch={Prefetch})...",
-            _rabbitOptions.QueueName, _rabbitOptions.HostName, _rabbitOptions.Port, _workerOptions.PrefetchCount);
+            "[RabbitMQ Worker] Đang lắng nghe '{Queue}' và sẽ phát sự kiện tới Exchange '{Exchange}'.",
+            _rabbitOptions.QueueName, _rabbitOptions.EventsExchange);
 
         using var registration = stoppingToken.Register(() => connectionClosedTcs.TrySetResult());
         await connectionClosedTcs.Task;
     }
 
-    private async Task HandleMessageAsync(
+    private async Task HandleJobAsync(
         IChannel channel,
         BasicDeliverEventArgs eventArgs,
         CancellationToken stoppingToken)
@@ -148,118 +162,105 @@ public sealed class BookingQueueConsumerWorker : BackgroundService
         }
         catch (JsonException ex)
         {
-            _logger.LogError(ex, "[RabbitMQ Worker] Thông điệp JSON không hợp lệ (DeliveryTag={DeliveryTag}). Loại bỏ khỏi hàng đợi.", deliveryTag);
+            _logger.LogError(ex, "[RabbitMQ Worker] Thông điệp JSON không hợp lệ (DeliveryTag={DeliveryTag}). Loại bỏ.", deliveryTag);
             await channel.BasicNackAsync(deliveryTag, multiple: false, requeue: false, cancellationToken: stoppingToken);
             return;
         }
 
         if (job is null)
         {
-            _logger.LogWarning("[RabbitMQ Worker] Thông điệp giải mã ra null (DeliveryTag={DeliveryTag}). Loại bỏ khỏi hàng đợi.", deliveryTag);
             await channel.BasicNackAsync(deliveryTag, multiple: false, requeue: false, cancellationToken: stoppingToken);
             return;
         }
 
         _logger.LogInformation(
-            "[RabbitMQ Worker] Nhận công việc Booking={BookingId}, EventId={EventId}, UserId={UserId}, Quantity={Quantity}, Priority={Priority}, DeliveryTag={DeliveryTag}",
-            job.BookingId, job.EventId, job.UserId, job.Quantity, job.Priority, deliveryTag);
+            "[RabbitMQ Worker] Nhận job Booking={BookingId}, EventId={EventId}, UserId={UserId}, Quantity={Quantity}, Priority={Priority}",
+            job.BookingId, job.EventId, job.UserId, job.Quantity, job.Priority);
 
         try
         {
-            // 1. Báo sang API chuyển sang trạng thái Processing (đồng thời đẩy SignalR cho Client)
-            var found = await _apiSyncClient.MarkProcessingAsync(
-                job.BookingId,
-                "Worker đã nhận yêu cầu từ RabbitMQ và đang kiểm tra xác nhận vé...",
+            // 1. Phát sự kiện BookingProcessing lên Event Bus (Chapter 07)
+            await _eventPublisher.PublishLifecycleEventAsync(
+                channel,
+                MessagingNames.BookingProcessingRoutingKey,
+                CreateEvent(job, "BookingProcessing", "Processing", "Worker đã nhận yêu cầu từ RabbitMQ và đang kiểm tra xác nhận vé..."),
                 stoppingToken);
 
-            if (!found)
-            {
-                _logger.LogWarning(
-                    "[RabbitMQ Worker] Không tìm thấy Booking={BookingId} trên API (có thể API vừa khởi động lại). Xác nhận bỏ qua.",
-                    job.BookingId);
-                await channel.BasicAckAsync(deliveryTag, multiple: false, cancellationToken: stoppingToken);
-                return;
-            }
-
-            // 2. Mô phỏng độ trễ kiểm tra nghiệp vụ phía sau
+            // 2. Mô phỏng độ trễ xử lý nghiệp vụ phía sau
             var delayMs = Math.Max(0, _workerOptions.ProcessingDelayMs);
             if (delayMs > 0)
             {
                 await Task.Delay(delayMs, stoppingToken);
             }
 
-            // 3. Lấy tồn kho mới nhất trước khi xác thực gRPC
-            var context = await _apiSyncClient.GetProcessingContextAsync(job.BookingId, stoppingToken);
-            if (context is null)
+            // 3. Tra cứu tồn kho hiện tại và gọi gRPC xác thực bước cuối
+            var availableTickets = await _apiReadClient.GetAvailableTicketsAsync(job.EventId, stoppingToken);
+            if (availableTickets is null)
             {
-                await channel.BasicAckAsync(deliveryTag, multiple: false, cancellationToken: stoppingToken);
+                await PublishOutcomeAndAckAsync(
+                    channel,
+                    deliveryTag,
+                    job,
+                    isConfirmed: false,
+                    message: $"Không tìm thấy sự kiện mã {job.EventId} để xác nhận.",
+                    stoppingToken);
                 return;
             }
 
-            // 4. Gọi dịch vụ nội bộ gRPC xác thực bước cuối (Chapter 05 + Chapter 06)
             var deadline = DateTime.UtcNow.AddSeconds(Math.Max(1, _workerOptions.GrpcTimeoutSeconds));
             var authReply = await _grpcClient.AuthorizeBookingConfirmationAsync(
                 new AuthorizeConfirmationRequest
                 {
-                    BookingId = context.BookingId.ToString(),
-                    EventId = context.EventId,
-                    UserId = context.UserId,
-                    Quantity = context.Quantity,
-                    AvailableTickets = context.CurrentAvailableTickets
+                    BookingId = job.BookingId.ToString(),
+                    EventId = job.EventId,
+                    UserId = job.UserId,
+                    Quantity = job.Quantity,
+                    AvailableTickets = availableTickets.Value
                 },
                 deadline: deadline,
                 cancellationToken: stoppingToken);
 
-            // 5. Đồng bộ kết quả cuối cùng về API (trừ vé nếu Confirmed và đẩy SignalR)
-            await _apiSyncClient.CompleteBookingAsync(
-                job.BookingId,
-                authReply.IsAuthorized,
-                authReply.Message,
+            // 4. Phát sự kiện kết quả (BookingConfirmed / BookingRejected) trước khi BasicAckAsync (Chapter 07 - Section 7.3.1)
+            await PublishOutcomeAndAckAsync(
+                channel,
+                deliveryTag,
+                job,
+                isConfirmed: authReply.IsAuthorized,
+                message: authReply.Message,
                 stoppingToken);
-
-            // 6. Xác nhận ACK thủ công để RabbitMQ xóa thông điệp khỏi hàng đợi
-            await channel.BasicAckAsync(deliveryTag, multiple: false, cancellationToken: stoppingToken);
-
-            _logger.LogInformation(
-                "[RabbitMQ Worker] Hoàn tất xử lý & BasicAck Booking={BookingId} (Authorized={Authorized}, Reason={Reason}).",
-                job.BookingId, authReply.IsAuthorized, authReply.ReasonCode);
         }
         catch (RpcException ex) when (ex.StatusCode is StatusCode.Unavailable or StatusCode.DeadlineExceeded)
         {
             _logger.LogWarning(
                 ex,
-                "[RabbitMQ Worker] Dịch vụ gRPC tạm thời lỗi ({StatusCode}) khi xử lý Booking={BookingId}. Đưa thông điệp trở lại hàng đợi (requeue=true).",
+                "[RabbitMQ Worker] Dịch vụ gRPC tạm thời lỗi ({StatusCode}) cho Booking={BookingId}. Đưa lại hàng đợi (requeue=true).",
                 ex.StatusCode, job.BookingId);
             await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
             await channel.BasicNackAsync(deliveryTag, multiple: false, requeue: true, cancellationToken: stoppingToken);
         }
         catch (RpcException ex)
         {
-            _logger.LogError(
-                ex,
-                "[RabbitMQ Worker] Lỗi nghiệp vụ gRPC ({StatusCode}) cho Booking={BookingId}. Từ chối đơn và ACK.",
-                ex.StatusCode, job.BookingId);
-            await _apiSyncClient.CompleteBookingAsync(
-                job.BookingId,
+            _logger.LogError(ex, "[RabbitMQ Worker] Lỗi nghiệp vụ gRPC ({StatusCode}) cho Booking={BookingId}.", ex.StatusCode, job.BookingId);
+            await PublishOutcomeAndAckAsync(
+                channel,
+                deliveryTag,
+                job,
                 isConfirmed: false,
-                $"Không thể xác thực qua gRPC ({ex.StatusCode}): {ex.Status.Detail}",
+                message: $"Không thể xác thực qua gRPC ({ex.StatusCode}): {ex.Status.Detail}",
                 stoppingToken);
-            await channel.BasicAckAsync(deliveryTag, multiple: false, cancellationToken: stoppingToken);
         }
         catch (HttpRequestException ex)
         {
             _logger.LogWarning(
                 ex,
-                "[RabbitMQ Worker] Tạm thời không liên lạc được với TicketBooking.Api khi xử lý Booking={BookingId}. Đưa lại hàng đợi (requeue=true).",
+                "[RabbitMQ Worker] Không đọc được tồn kho từ TicketBooking.Api cho Booking={BookingId}. Đưa lại hàng đợi (requeue=true).",
                 job.BookingId);
             await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
             await channel.BasicNackAsync(deliveryTag, multiple: false, requeue: true, cancellationToken: stoppingToken);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
-            _logger.LogInformation(
-                "[RabbitMQ Worker] Worker đang dừng khi xử lý dở Booking={BookingId}. Không gửi ACK để RabbitMQ giao lại.",
-                job.BookingId);
+            _logger.LogInformation("[RabbitMQ Worker] Đang dừng khi xử lý Booking={BookingId}. Không ACK để RabbitMQ giao lại.", job.BookingId);
         }
         catch (Exception ex)
         {
@@ -267,4 +268,52 @@ public sealed class BookingQueueConsumerWorker : BackgroundService
             await channel.BasicNackAsync(deliveryTag, multiple: false, requeue: false, cancellationToken: stoppingToken);
         }
     }
+
+    private async Task PublishOutcomeAndAckAsync(
+        IChannel channel,
+        ulong deliveryTag,
+        BookingJobMessage job,
+        bool isConfirmed,
+        string message,
+        CancellationToken stoppingToken)
+    {
+        var routingKey = isConfirmed
+            ? MessagingNames.BookingConfirmedRoutingKey
+            : MessagingNames.BookingRejectedRoutingKey;
+        var eventType = isConfirmed ? "BookingConfirmed" : "BookingRejected";
+        var status = isConfirmed ? "Confirmed" : "Rejected";
+
+        await _eventPublisher.PublishLifecycleEventAsync(
+            channel,
+            routingKey,
+            CreateEvent(job, eventType, status, message),
+            stoppingToken);
+
+        // Chỉ ACK job sau khi đã phát sự kiện kết quả thành công lên Event Bus
+        await channel.BasicAckAsync(deliveryTag, multiple: false, cancellationToken: stoppingToken);
+
+        _logger.LogInformation(
+            "[RabbitMQ Worker] Đã phát {EventType} và BasicAck Booking={BookingId}.",
+            eventType, job.BookingId);
+    }
+
+    private static BookingLifecycleEvent CreateEvent(
+        BookingJobMessage job,
+        string eventType,
+        string status,
+        string message) =>
+        new(
+            MessageEventId: Guid.NewGuid(),
+            EventType: eventType,
+            Version: 1,
+            BookingId: job.BookingId,
+            TicketEventId: job.EventId,
+            EventTitle: job.EventTitle,
+            UserId: job.UserId,
+            Quantity: job.Quantity,
+            TotalPrice: job.TotalPrice,
+            Status: status,
+            Message: message,
+            OccurredAt: DateTimeOffset.UtcNow,
+            SourceService: ServiceIdentity);
 }
