@@ -9,7 +9,7 @@ services:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 5s
       timeout: 5s
-      retries: 10
+      retries: 12
     networks:
       - ticket-network
 
@@ -17,6 +17,7 @@ services:
     build:
       context: .
       dockerfile: TicketBooking.GrpcService/Dockerfile
+    image: ticketbooking/grpc-service:chapter08
     container_name: ticket-grpc
     ports:
       - "5101:8080"
@@ -30,6 +31,7 @@ services:
     build:
       context: .
       dockerfile: TicketBooking.Api/Dockerfile
+    image: ticketbooking/api:chapter08
     container_name: ticket-api
     ports:
       - "5000:8080"
@@ -38,6 +40,7 @@ services:
       - ASPNETCORE_URLS=http://+:8080
       - GrpcServices__BookingValidationUrl=http://ticket-grpc:8080
       - GrpcServices__RequestTimeoutSeconds=5
+      - GrpcServices__MaxRetryAttempts=2
       - RabbitMq__HostName=ticket-rabbitmq
       - RabbitMq__Port=5672
     depends_on:
@@ -52,6 +55,7 @@ services:
     build:
       context: .
       dockerfile: TicketBooking.Worker/Dockerfile
+    image: ticketbooking/worker:chapter08
     container_name: ticket-worker
     environment:
       - DOTNET_ENVIRONMENT=Development
@@ -76,6 +80,7 @@ services:
     build:
       context: .
       dockerfile: TicketBooking.NotificationApi/Dockerfile
+    image: ticketbooking/notification-api:chapter08
     container_name: ticket-notification
     ports:
       - "5300:8080"
@@ -94,6 +99,7 @@ services:
     build:
       context: .
       dockerfile: TicketBooking.Analytics/Dockerfile
+    image: ticketbooking/analytics:chapter08
     container_name: ticket-analytics
     ports:
       - "5400:8080"
@@ -112,7 +118,9 @@ services:
     build:
       context: .
       dockerfile: TicketBooking.Client/Dockerfile
+    image: ticketbooking/client:chapter08
     container_name: ticket-client
+    profiles: ["client"]
     environment:
       - API_BASE_URL=http://ticket-api:8080
       - NOTIFICATION_API_URL=http://ticket-notification:8080

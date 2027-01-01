@@ -3,6 +3,7 @@ using Grpc.Core;
 using Microsoft.Extensions.Options;
 using TicketBooking.Api.Options;
 using TicketBooking.Grpc;
+using TicketBooking.Messaging.Observability;
 
 namespace TicketBooking.Api.Services;
 
@@ -22,7 +23,7 @@ public sealed record GrpcCallResult<T>(
 
 /// <summary>
 /// Lớp cổng giao tiếp gRPC nội bộ tới TicketBooking.GrpcService.
-/// Đóng gói chính sách deadline, truyền CancellationToken và chuẩn hóa ánh xạ RpcException.
+/// Áp dụng deadline, CancellationToken, Correlation ID và retry giới hạn (exponential backoff + jitter).
 /// </summary>
 public sealed class GrpcBookingValidationGateway
 {
@@ -42,87 +43,109 @@ public sealed class GrpcBookingValidationGateway
 
     public async Task<GrpcCallResult<ValidateBookingReply>> ValidateAndPriceBookingAsync(
         ValidateBookingRequest request,
+        string? correlationId,
         CancellationToken cancellationToken)
     {
-        return await ExecuteRpcAsync(
+        return await ExecuteWithRetryAsync(
             operationName: nameof(BookingValidationService.BookingValidationServiceClient.ValidateAndPriceBookingAsync),
-            rpcCall: deadline => _client.ValidateAndPriceBookingAsync(
+            correlationId: correlationId,
+            rpcCall: (headers, deadline) => _client.ValidateAndPriceBookingAsync(
                 request,
+                headers: headers,
                 deadline: deadline,
                 cancellationToken: cancellationToken).ResponseAsync,
             cancellationToken: cancellationToken);
     }
 
-    public async Task<GrpcCallResult<AuthorizeConfirmationReply>> AuthorizeBookingConfirmationAsync(
-        AuthorizeConfirmationRequest request,
-        CancellationToken cancellationToken)
-    {
-        return await ExecuteRpcAsync(
-            operationName: nameof(BookingValidationService.BookingValidationServiceClient.AuthorizeBookingConfirmationAsync),
-            rpcCall: deadline => _client.AuthorizeBookingConfirmationAsync(
-                request,
-                deadline: deadline,
-                cancellationToken: cancellationToken).ResponseAsync,
-            cancellationToken: cancellationToken);
-    }
-
-    private async Task<GrpcCallResult<T>> ExecuteRpcAsync<T>(
+    private async Task<GrpcCallResult<T>> ExecuteWithRetryAsync<T>(
         string operationName,
-        Func<DateTime, Task<T>> rpcCall,
+        string? correlationId,
+        Func<Metadata, DateTime, Task<T>> rpcCall,
         CancellationToken cancellationToken)
     {
         var timeoutSeconds = Math.Max(1, _options.RequestTimeoutSeconds);
-        var deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds);
-        var stopwatch = Stopwatch.StartNew();
+        var maxRetries = Math.Clamp(_options.MaxRetryAttempts, 0, 5);
+        var initialBackoffMs = Math.Max(50, _options.InitialBackoffMs);
 
-        try
+        var headers = new Metadata();
+        if (!string.IsNullOrWhiteSpace(correlationId))
         {
-            var reply = await rpcCall(deadline);
-            stopwatch.Stop();
-
-            _logger.LogInformation(
-                "[gRPC Client] {Operation} hoàn tất trong {ElapsedMs}ms (Target={Target})",
-                operationName, stopwatch.ElapsedMilliseconds, _options.BookingValidationUrl);
-
-            return GrpcCallResult<T>.Success(reply);
+            headers.Add(CorrelationIdExtensions.HeaderName.ToLowerInvariant(), correlationId);
         }
-        catch (RpcException ex)
-        {
-            stopwatch.Stop();
-            _logger.LogWarning(
-                ex,
-                "[gRPC Client] {Operation} thất bại sau {ElapsedMs}ms: StatusCode={StatusCode}, Detail={Detail}",
-                operationName, stopwatch.ElapsedMilliseconds, ex.StatusCode, ex.Status.Detail);
 
-            return ex.StatusCode switch
+        for (var attempt = 0; attempt <= maxRetries; attempt++)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds);
+            var stopwatch = Stopwatch.StartNew();
+
+            try
             {
-                StatusCode.InvalidArgument => GrpcCallResult<T>.Failure(
-                    StatusCodes.Status400BadRequest,
-                    "GRPC_INVALID_ARGUMENT",
-                    ex.Status.Detail),
-                StatusCode.DeadlineExceeded => GrpcCallResult<T>.Failure(
-                    StatusCodes.Status504GatewayTimeout,
-                    "GRPC_DEADLINE_EXCEEDED",
-                    $"Dịch vụ xác thực gRPC vượt quá thời gian chờ ({timeoutSeconds}s)."),
-                StatusCode.Cancelled => GrpcCallResult<T>.Failure(
-                    499,
-                    "GRPC_REQUEST_CANCELLED",
-                    "Yêu cầu đã bị hủy bởi máy khách."),
-                StatusCode.Unavailable => GrpcCallResult<T>.Failure(
-                    StatusCodes.Status503ServiceUnavailable,
-                    "GRPC_SERVICE_UNAVAILABLE",
-                    "Dịch vụ xác thực gRPC nội bộ tạm thời không khả dụng. Vui lòng thử lại sau."),
-                _ => GrpcCallResult<T>.Failure(
-                    StatusCodes.Status502BadGateway,
-                    "GRPC_CALL_FAILED",
-                    $"Lỗi giao tiếp dịch vụ nội bộ ({ex.StatusCode}): {ex.Status.Detail}")
-            };
+                var reply = await rpcCall(headers, deadline);
+                stopwatch.Stop();
+
+                _logger.LogInformation(
+                    "[gRPC Client] {Operation} thành công sau {ElapsedMs}ms (Attempt={Attempt}, Target={Target})",
+                    operationName, stopwatch.ElapsedMilliseconds, attempt + 1, _options.BookingValidationUrl);
+
+                return GrpcCallResult<T>.Success(reply);
+            }
+            catch (RpcException ex) when (ex.StatusCode == StatusCode.Unavailable && attempt < maxRetries)
+            {
+                stopwatch.Stop();
+                var backoffMs = initialBackoffMs * (1 << attempt) + Random.Shared.Next(0, 100);
+
+                _logger.LogWarning(
+                    "[gRPC Client] {Operation} gặp Unavailable ở lần {Attempt}/{MaxAttempts}. Thử lại sau {BackoffMs}ms (exponential backoff + jitter)...",
+                    operationName, attempt + 1, maxRetries + 1, backoffMs);
+
+                await Task.Delay(TimeSpan.FromMilliseconds(backoffMs), cancellationToken);
+            }
+            catch (RpcException ex)
+            {
+                stopwatch.Stop();
+                _logger.LogWarning(
+                    ex,
+                    "[gRPC Client] {Operation} thất bại sau {ElapsedMs}ms: StatusCode={StatusCode}, Detail={Detail}",
+                    operationName, stopwatch.ElapsedMilliseconds, ex.StatusCode, ex.Status.Detail);
+
+                return MapRpcException<T>(ex, timeoutSeconds);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                stopwatch.Stop();
+                _logger.LogInformation("[gRPC Client] {Operation} bị hủy theo CancellationToken.", operationName);
+                return GrpcCallResult<T>.Failure(499, "REQUEST_CANCELLED", "Yêu cầu đã bị hủy.");
+            }
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            stopwatch.Stop();
-            _logger.LogInformation("[gRPC Client] {Operation} bị hủy theo CancellationToken.", operationName);
-            return GrpcCallResult<T>.Failure(499, "REQUEST_CANCELLED", "Yêu cầu đã bị hủy.");
-        }
+
+        return GrpcCallResult<T>.Failure(
+            StatusCodes.Status503ServiceUnavailable,
+            "GRPC_SERVICE_UNAVAILABLE",
+            "Dịch vụ xác thực gRPC nội bộ tạm thời không khả dụng sau khi thử lại.");
     }
+
+    private static GrpcCallResult<T> MapRpcException<T>(RpcException ex, int timeoutSeconds) =>
+        ex.StatusCode switch
+        {
+            StatusCode.InvalidArgument => GrpcCallResult<T>.Failure(
+                StatusCodes.Status400BadRequest,
+                "GRPC_INVALID_ARGUMENT",
+                ex.Status.Detail),
+            StatusCode.DeadlineExceeded => GrpcCallResult<T>.Failure(
+                StatusCodes.Status504GatewayTimeout,
+                "GRPC_DEADLINE_EXCEEDED",
+                $"Dịch vụ xác thực gRPC vượt quá thời gian chờ ({timeoutSeconds}s)."),
+            StatusCode.Cancelled => GrpcCallResult<T>.Failure(
+                499,
+                "GRPC_REQUEST_CANCELLED",
+                "Yêu cầu đã bị hủy bởi máy khách."),
+            StatusCode.Unavailable => GrpcCallResult<T>.Failure(
+                StatusCodes.Status503ServiceUnavailable,
+                "GRPC_SERVICE_UNAVAILABLE",
+                "Dịch vụ xác thực gRPC nội bộ tạm thời không khả dụng. Vui lòng thử lại sau."),
+            _ => GrpcCallResult<T>.Failure(
+                StatusCodes.Status502BadGateway,
+                "GRPC_CALL_FAILED",
+                $"Lỗi giao tiếp dịch vụ nội bộ ({ex.StatusCode}): {ex.Status.Detail}")
+        };
 }

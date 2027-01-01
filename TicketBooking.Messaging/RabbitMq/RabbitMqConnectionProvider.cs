@@ -14,6 +14,7 @@ public sealed class RabbitMqConnectionProvider : IAsyncDisposable
     private readonly ILogger<RabbitMqConnectionProvider> _logger;
     private readonly SemaphoreSlim _connectionLock = new(1, 1);
     private IConnection? _connection;
+    private volatile bool _subscriberConnected;
 
     public RabbitMqConnectionProvider(
         IOptions<RabbitMqOptions> options,
@@ -24,6 +25,12 @@ public sealed class RabbitMqConnectionProvider : IAsyncDisposable
     }
 
     public RabbitMqOptions Options => _options;
+    public bool IsConnected => _connection is { IsOpen: true } || _subscriberConnected;
+
+    public void ReportSubscriberConnection(bool isConnected)
+    {
+        _subscriberConnected = isConnected;
+    }
 
     public async Task<IConnection> GetOrCreateConnectionAsync(CancellationToken cancellationToken)
     {

@@ -27,10 +27,11 @@ public sealed class RabbitMqBookingEventsSubscriber : RabbitMqTopicSubscriberBas
 
     public RabbitMqBookingEventsSubscriber(
         IOptions<RabbitMqOptions> options,
+        RabbitMqConnectionProvider connectionProvider,
         InMemoryBookingStore store,
         IHubContext<TicketHub> hubContext,
         ILogger<RabbitMqBookingEventsSubscriber> logger)
-        : base(options, logger)
+        : base(options, logger, connectionProvider)
     {
         _store = store;
         _hubContext = hubContext;

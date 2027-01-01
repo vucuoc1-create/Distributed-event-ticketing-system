@@ -27,11 +27,13 @@ public sealed class BookingValidationGrpcService : BookingValidationService.Book
     /// <summary>
     /// Kiểm tra tính hợp lệ của yêu cầu đặt vé theo chính sách hệ thống và tính toán tổng chi phí.
     /// </summary>
-    public override Task<ValidateBookingReply> ValidateAndPriceBooking(
+    public override async Task<ValidateBookingReply> ValidateAndPriceBooking(
         ValidateBookingRequest request,
         ServerCallContext context)
     {
         context.CancellationToken.ThrowIfCancellationRequested();
+        var correlationId = context.RequestHeaders.GetValue("x-correlation-id") ?? string.Empty;
+        using var scope = _logger.BeginScope(new Dictionary<string, object> { ["CorrelationId"] = correlationId });
 
         if (request.EventId <= 0)
         {
@@ -63,7 +65,7 @@ public sealed class BookingValidationGrpcService : BookingValidationService.Book
                 "[gRPC Validate] Từ chối đơn do vượt giới hạn mỗi lần đặt: UserId={UserId}, Quantity={Quantity}, Max={Max}",
                 request.UserId, request.Quantity, _rules.MaxTicketsPerBooking);
 
-            return Task.FromResult(new ValidateBookingReply
+            return new ValidateBookingReply
             {
                 IsApproved = false,
                 ReasonCode = "MAX_TICKETS_PER_ORDER_EXCEEDED",
@@ -73,7 +75,7 @@ public sealed class BookingValidationGrpcService : BookingValidationService.Book
                 TotalPrice = 0,
                 ValidationReference = string.Empty,
                 ValidatedBy = ServiceIdentity
-            });
+            };
         }
 
         if (request.Quantity > request.AvailableTickets)
@@ -82,7 +84,7 @@ public sealed class BookingValidationGrpcService : BookingValidationService.Book
                 "[gRPC Validate] Từ chối đơn do không đủ vé: EventId={EventId}, Available={Available}, Requested={Requested}",
                 request.EventId, request.AvailableTickets, request.Quantity);
 
-            return Task.FromResult(new ValidateBookingReply
+            return new ValidateBookingReply
             {
                 IsApproved = false,
                 ReasonCode = "INSUFFICIENT_TICKETS",
@@ -92,7 +94,7 @@ public sealed class BookingValidationGrpcService : BookingValidationService.Book
                 TotalPrice = 0,
                 ValidationReference = string.Empty,
                 ValidatedBy = ServiceIdentity
-            });
+            };
         }
 
         var subtotal = Math.Round(request.UnitPrice * request.Quantity, 2, MidpointRounding.AwayFromZero);
@@ -104,7 +106,7 @@ public sealed class BookingValidationGrpcService : BookingValidationService.Book
             "[gRPC Validate] Chấp thuận đơn: Reference={Reference}, Subtotal={Subtotal}, ServiceFee={ServiceFee}, TotalPrice={TotalPrice}",
             reference, subtotal, serviceFee, totalPrice);
 
-        return Task.FromResult(new ValidateBookingReply
+        return await Task.FromResult(new ValidateBookingReply
         {
             IsApproved = true,
             ReasonCode = "APPROVED",
@@ -125,6 +127,8 @@ public sealed class BookingValidationGrpcService : BookingValidationService.Book
         ServerCallContext context)
     {
         context.CancellationToken.ThrowIfCancellationRequested();
+        var correlationId = context.RequestHeaders.GetValue("x-correlation-id") ?? string.Empty;
+        using var scope = _logger.BeginScope(new Dictionary<string, object> { ["CorrelationId"] = correlationId });
 
         if (string.IsNullOrWhiteSpace(request.BookingId) || !Guid.TryParse(request.BookingId, out _))
         {

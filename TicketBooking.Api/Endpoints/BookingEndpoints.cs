@@ -19,7 +19,9 @@ public static class BookingEndpoints
             service = "TicketBooking.Api",
             status = "running",
             version = "1.0.0",
-            chapter = "Chapter 07 - Event-Driven Architecture & Pub/Sub with RabbitMQ",
+            pid = Environment.ProcessId,
+            chapter = "Chapter 08 - Distributed Operations, Health Checks, Retry & Idempotency",
+            healthEndpoint = "/health",
             signalRHub = "/hubs/tickets",
             graphqlEndpoint = "/graphql",
             graphqlSchemaEndpoint = "/graphql/schema",
@@ -102,16 +104,42 @@ public static class BookingEndpoints
             return Results.BadRequest(new ApiError("INVALID_QUANTITY", "Số lượng vé đặt phải lớn hơn 0."));
         }
 
+        var normalizedUserId = request.UserId.Trim();
+        var idempotencyKey = httpContext.Request.Headers["Idempotency-Key"].FirstOrDefault()?.Trim();
+        var correlationId = httpContext.TraceIdentifier;
+
+        // 0. Kiểm tra Idempotency-Key tránh tạo trùng đơn khi client retry (Chapter 08)
+        var idempotencyCheck = store.CheckIdempotency(idempotencyKey, request.EventId, normalizedUserId, request.Quantity);
+        if (idempotencyCheck.Status == IdempotencyCheckStatus.Conflict)
+        {
+            logger.LogWarning(
+                "[Idempotency] Xung đột Idempotency-Key={IdempotencyKey} với dữ liệu khác cho UserId={UserId}.",
+                idempotencyKey, normalizedUserId);
+
+            return Results.Conflict(new ApiError(
+                "IDEMPOTENCY_KEY_CONFLICT",
+                "Idempotency-Key đã được sử dụng cho một yêu cầu đặt vé khác."));
+        }
+
+        if (idempotencyCheck.Status == IdempotencyCheckStatus.Replayed && idempotencyCheck.ExistingBooking is not null)
+        {
+            logger.LogInformation(
+                "[Idempotency] Trả lại kết quả đã xử lý trước đó cho IdempotencyKey={IdempotencyKey}, BookingId={BookingId}.",
+                idempotencyKey, idempotencyCheck.ExistingBooking.Id);
+
+            httpContext.Response.Headers["X-Idempotency-Replayed"] = "true";
+            return Results.Accepted($"{baseRoute}/{idempotencyCheck.ExistingBooking.Id}", idempotencyCheck.ExistingBooking);
+        }
+
         var ev = store.GetEvent(request.EventId);
         if (ev is null)
         {
             return Results.NotFound(new ApiError("EVENT_NOT_FOUND", $"Không tìm thấy sự kiện với mã ID = {request.EventId}."));
         }
 
-        var normalizedUserId = request.UserId.Trim();
         var priority = Math.Clamp(request.Priority <= 0 ? 1 : request.Priority, 1, 5);
 
-        // 1. Gọi dịch vụ nội bộ gRPC để kiểm tra chính sách và tính tổng chi phí (Chapter 05)
+        // 1. Gọi dịch vụ nội bộ gRPC (có deadline, retry backoff + jitter, Correlation ID)
         var validationResult = await grpcGateway.ValidateAndPriceBookingAsync(
             new ValidateBookingRequest
             {
@@ -122,6 +150,7 @@ public static class BookingEndpoints
                 AvailableTickets = ev.AvailableTickets,
                 UnitPrice = (double)ev.TicketPrice
             },
+            correlationId,
             httpContext.RequestAborted);
 
         if (!validationResult.IsSuccess || validationResult.Value is null)
@@ -141,9 +170,9 @@ public static class BookingEndpoints
             return Results.BadRequest(new ApiError(reply.ReasonCode, reply.Message));
         }
 
-        // 2. Tạo yêu cầu đặt vé với trạng thái ban đầu là Pending
+        // 2. Tạo đơn Pending và ghi nhận Idempotency-Key nguyên tử
         var now = DateTimeOffset.UtcNow;
-        var booking = new BookingDto(
+        var candidateBooking = new BookingDto(
             Id: Guid.NewGuid(),
             EventId: ev.Id,
             EventTitle: ev.Title,
@@ -155,9 +184,14 @@ public static class BookingEndpoints
             UpdatedAt: now
         );
 
-        store.AddBooking(booking);
+        var (added, booking) = store.AddBookingIdempotent(candidateBooking, idempotencyKey);
+        if (!added)
+        {
+            httpContext.Response.Headers["X-Idempotency-Replayed"] = "true";
+            return Results.Accepted($"{baseRoute}/{booking.Id}", booking);
+        }
 
-        // 3. Gửi công việc vào hàng đợi Worker (Chapter 06) + phát sự kiện BookingCreated lên Event Bus (Chapter 07)
+        // 3. Đưa job vào RabbitMQ và phát sự kiện BookingCreated kèm CorrelationId
         var job = new BookingJobMessage(
             BookingId: booking.Id,
             EventId: booking.EventId,
@@ -168,7 +202,8 @@ public static class BookingEndpoints
             TotalPrice: booking.TotalPrice,
             ValidationReference: reply.ValidationReference,
             Priority: priority,
-            CreatedAt: now
+            CreatedAt: now,
+            CorrelationId: correlationId
         );
 
         var createdEvent = new BookingLifecycleEvent(
@@ -184,7 +219,8 @@ public static class BookingEndpoints
             Status: booking.Status,
             Message: $"Đơn đặt vé {booking.Id} đã được tiếp nhận và đưa vào hàng đợi xử lý.",
             OccurredAt: now,
-            SourceService: "TicketBooking.Api"
+            SourceService: "TicketBooking.Api",
+            CorrelationId: correlationId
         );
 
         var (published, publishError) = await publisher.TryPublishBookingCreatedAsync(
@@ -194,15 +230,15 @@ public static class BookingEndpoints
 
         if (!published)
         {
-            store.RemoveBooking(booking.Id);
+            store.RemoveBooking(booking.Id, idempotencyKey);
             return Results.Json(
                 new ApiError("RABBITMQ_UNAVAILABLE", publishError ?? "Không thể gửi yêu cầu vào hàng đợi RabbitMQ."),
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
 
         logger.LogInformation(
-            "Đã tiếp nhận yêu cầu đặt vé: BookingId={BookingId}, EventId={EventId}, UserId={UserId}, TotalPrice={TotalPrice}, Priority={Priority}, Status=Pending",
-            booking.Id, booking.EventId, booking.UserId, booking.TotalPrice, priority);
+            "Đã tiếp nhận yêu cầu đặt vé: BookingId={BookingId}, EventId={EventId}, UserId={UserId}, TotalPrice={TotalPrice}, Priority={Priority}, IdempotencyKey={IdempotencyKey}, CorrelationId={CorrelationId}",
+            booking.Id, booking.EventId, booking.UserId, booking.TotalPrice, priority, idempotencyKey ?? "none", correlationId);
 
         return Results.Accepted($"{baseRoute}/{booking.Id}", booking);
     }

@@ -2,8 +2,20 @@ using TicketBooking.Api.Models;
 
 namespace TicketBooking.Api.Services;
 
+public enum IdempotencyCheckStatus
+{
+    NewRequest,
+    Replayed,
+    Conflict
+}
+
+public sealed record IdempotencyCheckResult(
+    IdempotencyCheckStatus Status,
+    BookingDto? ExistingBooking
+);
+
 /// <summary>
-/// Kho dữ liệu trong bộ nhớ đảm bảo an toàn đa luồng cho danh sách sự kiện và đơn đặt vé.
+/// Kho dữ liệu trong bộ nhớ đảm bảo an toàn đa luồng cho sự kiện, đơn đặt vé và khóa Idempotency-Key.
 /// </summary>
 public sealed class InMemoryBookingStore
 {
@@ -44,6 +56,14 @@ public sealed class InMemoryBookingStore
     ];
 
     private readonly List<BookingDto> _bookings = [];
+    private readonly Dictionary<string, IdempotencyEntry> _idempotencyEntries = new(StringComparer.Ordinal);
+
+    private sealed record IdempotencyEntry(
+        Guid BookingId,
+        int EventId,
+        string UserId,
+        int Quantity
+    );
 
     public IReadOnlyList<EventDto> GetEvents()
     {
@@ -87,18 +107,79 @@ public sealed class InMemoryBookingStore
         }
     }
 
-    public void AddBooking(BookingDto booking)
+    public IdempotencyCheckResult CheckIdempotency(
+        string? idempotencyKey,
+        int eventId,
+        string userId,
+        int quantity)
     {
+        if (string.IsNullOrWhiteSpace(idempotencyKey))
+        {
+            return new IdempotencyCheckResult(IdempotencyCheckStatus.NewRequest, null);
+        }
+
         lock (_stateLock)
         {
-            _bookings.Add(booking);
+            if (!_idempotencyEntries.TryGetValue(idempotencyKey, out var entry))
+            {
+                return new IdempotencyCheckResult(IdempotencyCheckStatus.NewRequest, null);
+            }
+
+            if (entry.EventId != eventId
+                || !string.Equals(entry.UserId, userId, StringComparison.OrdinalIgnoreCase)
+                || entry.Quantity != quantity)
+            {
+                return new IdempotencyCheckResult(IdempotencyCheckStatus.Conflict, null);
+            }
+
+            var existing = _bookings.FirstOrDefault(b => b.Id == entry.BookingId);
+            return existing is null
+                ? new IdempotencyCheckResult(IdempotencyCheckStatus.NewRequest, null)
+                : new IdempotencyCheckResult(IdempotencyCheckStatus.Replayed, existing);
         }
     }
 
-    public bool RemoveBooking(Guid bookingId)
+    public (bool Added, BookingDto StoredBooking) AddBookingIdempotent(
+        BookingDto booking,
+        string? idempotencyKey)
     {
         lock (_stateLock)
         {
+            if (!string.IsNullOrWhiteSpace(idempotencyKey)
+                && _idempotencyEntries.TryGetValue(idempotencyKey, out var entry))
+            {
+                var existing = _bookings.FirstOrDefault(b => b.Id == entry.BookingId);
+                if (existing is not null)
+                {
+                    return (false, existing);
+                }
+            }
+
+            _bookings.Add(booking);
+            if (!string.IsNullOrWhiteSpace(idempotencyKey))
+            {
+                _idempotencyEntries[idempotencyKey] = new IdempotencyEntry(
+                    booking.Id,
+                    booking.EventId,
+                    booking.UserId,
+                    booking.Quantity);
+            }
+
+            return (true, booking);
+        }
+    }
+
+    public bool RemoveBooking(Guid bookingId, string? idempotencyKey = null)
+    {
+        lock (_stateLock)
+        {
+            if (!string.IsNullOrWhiteSpace(idempotencyKey)
+                && _idempotencyEntries.TryGetValue(idempotencyKey, out var entry)
+                && entry.BookingId == bookingId)
+            {
+                _idempotencyEntries.Remove(idempotencyKey);
+            }
+
             var index = _bookings.FindIndex(b => b.Id == bookingId);
             if (index < 0)
             {

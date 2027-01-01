@@ -14,19 +14,19 @@ var analyticsApiUrl = Environment.GetEnvironmentVariable("ANALYTICS_API_URL")
     ?? (args.Length > 2 ? args[2].TrimEnd('/') : "http://localhost:5400");
 
 Console.WriteLine("==========================================================================================");
-Console.WriteLine("  HỆ THỐNG ĐẶT VÉ SỰ KIỆN PHÂN TÁN - CONSOLE CLIENT (CHAPTER 07)                          ");
-Console.WriteLine("  REST (CH.02) + GRAPHQL (CH.04) + GRPC (CH.05) + RABBITMQ WORKER (CH.06) + PUB/SUB (CH.07)");
+Console.WriteLine("  HỆ THỐNG ĐẶT VÉ SỰ KIỆN PHÂN TÁN - CONSOLE CLIENT (CHAPTER 08)                          ");
+Console.WriteLine("  OPERATIONS: HEALTH CHECK + CORRELATION ID + RETRY BACKOFF + IDEMPOTENCY KEY             ");
 Console.WriteLine("==========================================================================================");
 Console.WriteLine($"Ticket API       : {apiBaseUrl}");
 Console.WriteLine($"Notification API : {notificationApiUrl}");
 Console.WriteLine($"Analytics API    : {analyticsApiUrl}\n");
 
-using var http = new HttpClient { BaseAddress = new Uri(apiBaseUrl) };
-using var notificationHttp = new HttpClient { BaseAddress = new Uri(notificationApiUrl) };
-using var analyticsHttp = new HttpClient { BaseAddress = new Uri(analyticsApiUrl) };
+using var http = new HttpClient { BaseAddress = new Uri(apiBaseUrl), Timeout = TimeSpan.FromSeconds(10) };
+using var notificationHttp = new HttpClient { BaseAddress = new Uri(notificationApiUrl), Timeout = TimeSpan.FromSeconds(10) };
+using var analyticsHttp = new HttpClient { BaseAddress = new Uri(analyticsApiUrl), Timeout = TimeSpan.FromSeconds(10) };
 
 // -------------------------------------------------------------
-// [BƯỚC 1] Kết nối SignalR Hub tại dịch vụ NotificationApi (Chapter 07)
+// [BƯỚC 1] Kết nối SignalR Hub tại dịch vụ NotificationApi
 // -------------------------------------------------------------
 Console.WriteLine("[BƯỚC 1] Khởi tạo kết nối SignalR Hub tới NotificationApi...");
 var hubUrl = $"{notificationApiUrl}/hubs/notifications";
@@ -95,17 +95,18 @@ try
     Console.WriteLine();
 
     // -------------------------------------------------------------
-    // [BƯỚC 3] Tạo đơn đặt vé qua REST API (POST /bookings -> 202 Accepted)
+    // [BƯỚC 3] Tạo đơn đặt vé kèm Idempotency-Key & Correlation ID (Chapter 08)
     // -------------------------------------------------------------
     var targetEvent = events.First(e => e.AvailableTickets > 0);
     const string currentUserId = "USER_SV001";
     const int bookQuantity = 2;
     const int bookingPriority = 2;
+    var idempotencyKey = $"idem-{Guid.NewGuid():N}";
+    var correlationId = $"cli-{Guid.NewGuid().ToString("N")[..8]}";
+    var bookingPayload = new CreateBookingRequest(targetEvent.Id, currentUserId, bookQuantity, bookingPriority);
 
-    Console.WriteLine($"[BƯỚC 3] Gửi yêu cầu đặt vé cho '{targetEvent.Title}' qua REST (POST /bookings, Priority={bookingPriority})...");
-    var createResponse = await http.PostAsJsonAsync(
-        "/bookings",
-        new CreateBookingRequest(targetEvent.Id, currentUserId, bookQuantity, bookingPriority));
+    Console.WriteLine($"[BƯỚC 3] Gửi POST /bookings (Priority={bookingPriority}, Idempotency-Key={idempotencyKey}, CorrelationId={correlationId})...");
+    var createResponse = await SendBookingWithHeadersAsync(http, bookingPayload, idempotencyKey, correlationId);
 
     if (createResponse.StatusCode is not (HttpStatusCode.Accepted or HttpStatusCode.Created))
     {
@@ -121,7 +122,16 @@ try
     }
 
     Console.WriteLine($" -> HTTP {(int)createResponse.StatusCode} {createResponse.StatusCode} | Location: {createResponse.Headers.Location}");
-    Console.WriteLine($" -> Đã tạo đơn [{createdBooking.Id}] | Trạng thái: [{createdBooking.Status}] | Tổng tiền (gRPC tính gồm phí 5%): {createdBooking.TotalPrice:N0} VND\n");
+    Console.WriteLine($" -> Đã tạo đơn [{createdBooking.Id}] | Trạng thái: [{createdBooking.Status}] | Tổng tiền (gRPC tính gồm phí 5%): {createdBooking.TotalPrice:N0} VND");
+
+    // Kiểm chứng tính lũy đẳng: gửi lại cùng Idempotency-Key (giả lập retry sau send-omission failure)
+    Console.WriteLine($" -> [Idempotency Test] Gửi lại cùng yêu cầu với Idempotency-Key={idempotencyKey}...");
+    var replayResponse = await SendBookingWithHeadersAsync(http, bookingPayload, idempotencyKey, correlationId);
+    var replayedBooking = await replayResponse.Content.ReadFromJsonAsync<BookingDto>();
+    var replayedHeader = replayResponse.Headers.TryGetValues("X-Idempotency-Replayed", out var vals)
+        ? string.Join(",", vals)
+        : "false";
+    Console.WriteLine($" -> Kết quả Replay: BookingId={replayedBooking?.Id} (Khớp đơn gốc={replayedBooking?.Id == createdBooking.Id}), X-Idempotency-Replayed={replayedHeader}\n");
 
     // -------------------------------------------------------------
     // [BƯỚC 4] Theo dõi thông báo sự kiện qua SignalR tại NotificationApi
@@ -222,9 +232,9 @@ try
         invalidFieldQuery);
 
     // -------------------------------------------------------------
-    // [BƯỚC 7] Kiểm thử cơ chế phản hồi lỗi chuẩn RESTful + gRPC
+    // [BƯỚC 7] Kiểm thử phản hồi lỗi RESTful + gRPC + Idempotency Conflict
     // -------------------------------------------------------------
-    Console.WriteLine("\n[BƯỚC 7] Kiểm thử cơ chế phản hồi lỗi chuẩn RESTful & gRPC...");
+    Console.WriteLine("\n[BƯỚC 7] Kiểm thử cơ chế phản hồi lỗi chuẩn RESTful, gRPC & Idempotency...");
     Console.WriteLine(" -> Test 1: Đặt vé sự kiện không tồn tại (ID = 9999)...");
     var notFoundResp = await http.PostAsJsonAsync("/bookings", new CreateBookingRequest(9999, currentUserId, 1));
     await PrintApiErrorAsync(notFoundResp);
@@ -237,11 +247,19 @@ try
     var policyRejectedResp = await http.PostAsJsonAsync("/bookings", new CreateBookingRequest(targetEvent.Id, currentUserId, 15));
     await PrintApiErrorAsync(policyRejectedResp);
 
+    Console.WriteLine(" -> Test 4: Dùng lại Idempotency-Key với payload khác (kỳ vọng 409 Conflict)...");
+    var conflictResp = await SendBookingWithHeadersAsync(
+        http,
+        new CreateBookingRequest(targetEvent.Id, currentUserId, 3, bookingPriority),
+        idempotencyKey,
+        correlationId);
+    await PrintApiErrorAsync(conflictResp);
+
     // -------------------------------------------------------------
-    // [BƯỚC 8] Kiểm chứng các dịch vụ Subscriber độc lập (NotificationApi & Analytics)
+    // [BƯỚC 8] Kiểm chứng các Subscriber độc lập (NotificationApi & Analytics)
     // -------------------------------------------------------------
     Console.WriteLine("\n============================================================================");
-    Console.WriteLine("  [BƯỚC 8] KIỂM CHỨNG CÁC SUBSCRIBER ĐỘC LẬP TRÊN EVENT BUS (CHAPTER 07)   ");
+    Console.WriteLine("  [BƯỚC 8] KIỂM CHỨNG SUBSCRIBER & HEALTH CHECKS (CHAPTER 08)               ");
     Console.WriteLine("============================================================================");
 
     var notifications = await notificationHttp.GetFromJsonAsync<List<BookingNotificationDto>>(
@@ -253,7 +271,7 @@ try
         var summary = await analyticsHttp.GetFromJsonAsync<AnalyticsSummaryDto>("/analytics/summary");
         if (summary is not null)
         {
-            Console.WriteLine($" -> AnalyticsApi: Tổng sự kiện={summary.TotalEventsReceived}, Created={summary.BookingCreatedCount}, Processing={summary.BookingProcessingCount}, Confirmed={summary.BookingConfirmedCount}, Vé đã xác nhận={summary.ConfirmedTicketsTotal}, Doanh thu={summary.ConfirmedRevenueTotal:N0} VND.");
+            Console.WriteLine($" -> AnalyticsApi: Tổng sự kiện={summary.TotalEventsReceived}, Created={summary.BookingCreatedCount}, Processing={summary.BookingProcessingCount}, Confirmed={summary.BookingConfirmedCount}, Vé xác nhận={summary.ConfirmedTicketsTotal}, Doanh thu={summary.ConfirmedRevenueTotal:N0} VND.");
         }
     }
     catch (HttpRequestException ex)
@@ -261,39 +279,74 @@ try
         Console.WriteLine($" -> AnalyticsApi chưa phản hồi: {ex.Message}");
     }
 
-    Console.WriteLine("\n[HOÀN TẤT] Toàn bộ luồng hướng sự kiện & Pub/Sub (Chapter 07) đã chạy thành công!");
+    await PrintHealthStatusAsync(http, "TicketBooking.Api");
+    await PrintHealthStatusAsync(notificationHttp, "TicketBooking.NotificationApi");
+    await PrintHealthStatusAsync(analyticsHttp, "TicketBooking.Analytics");
+
+    Console.WriteLine("\n[HOÀN TẤT] Toàn bộ luồng vận hành phân tán (Chapter 08) đã chạy thành công!");
 }
 catch (HttpRequestException ex)
 {
     Console.WriteLine($"\n[LỖI KẾT NỐI MẠNG] Không thể kết nối dịch vụ: {ex.Message}");
-    Console.WriteLine("Gợi ý: Hãy khởi chạy RabbitMQ, GrpcService, Api, Worker, NotificationApi và Analytics trước khi chạy Client.");
+    Console.WriteLine("Gợi ý: Hãy khởi chạy toàn bộ hệ thống qua 'docker compose up -d --build' hoặc các terminal .NET trước khi chạy Client.");
 }
 catch (Exception ex)
 {
     Console.WriteLine($"\n[LỖI]: {ex.Message}");
 }
 
+static async Task<HttpResponseMessage> SendBookingWithHeadersAsync(
+    HttpClient http,
+    CreateBookingRequest payload,
+    string idempotencyKey,
+    string correlationId)
+{
+    using var request = new HttpRequestMessage(HttpMethod.Post, "/bookings")
+    {
+        Content = JsonContent.Create(payload)
+    };
+    request.Headers.TryAddWithoutValidation("Idempotency-Key", idempotencyKey);
+    request.Headers.TryAddWithoutValidation("X-Correlation-Id", correlationId);
+    return await http.SendAsync(request);
+}
+
 static async Task WaitForServiceReadyAsync(HttpClient http, string serviceName)
 {
-    for (var attempt = 1; attempt <= 15; attempt++)
+    var delayMs = 250;
+    for (var attempt = 1; attempt <= 6; attempt++)
     {
         try
         {
-            using var resp = await http.GetAsync("/");
+            using var resp = await http.GetAsync("/health");
             if (resp.IsSuccessStatusCode)
             {
                 return;
             }
         }
-        catch (HttpRequestException) when (attempt < 15)
+        catch (HttpRequestException) when (attempt < 6)
         {
-            // Chờ dịch vụ khởi động trong Docker Compose
+            // Exponential backoff + jitter khi dịch vụ đang khởi động trong Docker Compose
         }
 
-        await Task.Delay(TimeSpan.FromSeconds(1));
+        var jitter = Random.Shared.Next(0, 150);
+        await Task.Delay(TimeSpan.FromMilliseconds(delayMs + jitter));
+        delayMs = Math.Min(delayMs * 2, 4000);
     }
 
-    Console.WriteLine($"[Cảnh báo] {serviceName} chưa sẵn sàng sau 15 giây chờ.");
+    Console.WriteLine($"[Cảnh báo] {serviceName} chưa sẵn sàng sau các lần thử backoff.");
+}
+
+static async Task PrintHealthStatusAsync(HttpClient client, string serviceName)
+{
+    try
+    {
+        var json = await client.GetStringAsync("/health");
+        Console.WriteLine($" -> [Health] {serviceName}: {json}");
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($" -> [Health] {serviceName}: Không kiểm tra được ({ex.Message})");
+    }
 }
 
 static async Task SendGraphqlQueryAsync(HttpClient http, string title, string query)

@@ -6,6 +6,8 @@ using TicketBooking.Api.Hubs;
 using TicketBooking.Api.Options;
 using TicketBooking.Api.Services;
 using TicketBooking.Grpc;
+using TicketBooking.Messaging.Health;
+using TicketBooking.Messaging.Observability;
 using TicketBooking.Messaging.Options;
 using TicketBooking.Messaging.RabbitMq;
 
@@ -28,19 +30,23 @@ builder.Services.AddSingleton(provider =>
         provider.GetRequiredService<GrpcChannel>()));
 builder.Services.AddSingleton<GrpcBookingValidationGateway>();
 
-// Đăng ký hạ tầng RabbitMQ (Chapter 06 & 07): Producer + Subscriber cập nhật trạng thái nội bộ
+// Đăng ký hạ tầng RabbitMQ (Chapter 06 & 07)
 builder.Services.AddSingleton<RabbitMqConnectionProvider>();
 builder.Services.AddSingleton<RabbitMqTopicEventPublisher>();
 builder.Services.AddSingleton<RabbitMqBookingPublisher>();
 builder.Services.AddHostedService<RabbitMqBookingEventsSubscriber>();
 
-// Đăng ký kho dữ liệu, SignalR (Chapter 03) và GraphQL (Chapter 04)
+// Đăng ký kho dữ liệu, SignalR, GraphQL & Health Check (Chapter 08)
 builder.Services.AddSingleton<InMemoryBookingStore>();
 builder.Services.AddSingleton<TicketGraphqlExecutor>();
 builder.Services.AddSignalR();
+builder.Services.AddHealthChecks()
+    .AddCheck<RabbitMqHealthCheck>("rabbitmq");
 
 var app = builder.Build();
 
+app.UseCorrelationId();
+app.MapJsonHealthCheck("TicketBooking.Api");
 app.MapTicketBookingEndpoints();
 app.MapGraphqlEndpoints();
 app.MapHub<TicketHub>("/hubs/tickets");

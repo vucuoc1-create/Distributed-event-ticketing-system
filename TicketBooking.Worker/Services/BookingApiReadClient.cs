@@ -1,11 +1,12 @@
 using System.Net;
 using System.Net.Http.Json;
+using TicketBooking.Messaging.Observability;
 
 namespace TicketBooking.Worker.Services;
 
 /// <summary>
 /// HTTP client chỉ đọc truy vấn tồn kho sự kiện hiện tại từ TicketBooking.Api.
-/// Worker không gọi API để cập nhật trạng thái mà phát sự kiện qua RabbitMQ Topic Exchange (Chapter 07).
+/// Được cấu hình kèm Timeout và Retry (exponential backoff + jitter) ở DI (Chapter 08).
 /// </summary>
 public sealed class BookingApiReadClient
 {
@@ -18,9 +19,16 @@ public sealed class BookingApiReadClient
 
     public async Task<int?> GetAvailableTicketsAsync(
         int eventId,
+        string? correlationId,
         CancellationToken cancellationToken)
     {
-        var response = await _http.GetAsync($"/events/{eventId}", cancellationToken);
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"/events/{eventId}");
+        if (!string.IsNullOrWhiteSpace(correlationId))
+        {
+            request.Headers.TryAddWithoutValidation(CorrelationIdExtensions.HeaderName, correlationId);
+        }
+
+        using var response = await _http.SendAsync(request, cancellationToken);
         if (response.StatusCode == HttpStatusCode.NotFound)
         {
             return null;

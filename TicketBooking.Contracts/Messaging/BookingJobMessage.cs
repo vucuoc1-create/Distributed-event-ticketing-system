@@ -1,7 +1,7 @@
 namespace TicketBooking.Contracts.Messaging;
 
 /// <summary>
-/// Thông điệp công việc xác nhận đặt vé được gửi qua hàng đợi RabbitMQ (Chapter 06).
+/// Thông điệp công việc xác nhận đặt vé được gửi qua hàng đợi RabbitMQ (Chapter 06 - 08).
 /// </summary>
 public sealed record BookingJobMessage(
     Guid BookingId,
@@ -13,5 +13,6 @@ public sealed record BookingJobMessage(
     decimal TotalPrice,
     string ValidationReference,
     int Priority,
-    DateTimeOffset CreatedAt
+    DateTimeOffset CreatedAt,
+    string CorrelationId = ""
 );

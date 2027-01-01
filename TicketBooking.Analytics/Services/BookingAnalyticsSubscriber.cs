@@ -17,9 +17,10 @@ public sealed class BookingAnalyticsSubscriber : RabbitMqTopicSubscriberBase
 
     public BookingAnalyticsSubscriber(
         IOptions<RabbitMqOptions> options,
+        RabbitMqConnectionProvider connectionProvider,
         BookingAnalyticsStore store,
         ILogger<BookingAnalyticsSubscriber> logger)
-        : base(options, logger)
+        : base(options, logger, connectionProvider)
     {
         _store = store;
         _logger = logger;

@@ -19,15 +19,19 @@ namespace TicketBooking.Messaging.RabbitMq;
 public abstract class RabbitMqTopicSubscriberBase : BackgroundService
 {
     private readonly RabbitMqOptions _options;
+    private readonly RabbitMqConnectionProvider? _connectionProvider;
     private readonly ILogger _logger;
     private readonly ConcurrentDictionary<Guid, byte> _processedEventIds = new();
+    private long _processedCount;
 
     protected RabbitMqTopicSubscriberBase(
         IOptions<RabbitMqOptions> options,
-        ILogger logger)
+        ILogger logger,
+        RabbitMqConnectionProvider? connectionProvider = null)
     {
         _options = options.Value;
         _logger = logger;
+        _connectionProvider = connectionProvider;
     }
 
     protected abstract string SubscriberName { get; }
@@ -38,6 +42,14 @@ public abstract class RabbitMqTopicSubscriberBase : BackgroundService
         BookingLifecycleEvent lifecycleEvent,
         string routingKey,
         CancellationToken cancellationToken);
+
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        _logger.LogInformation(
+            "[{Subscriber}] Đang thực hiện graceful shutdown (PID={Pid}, ProcessedEvents={ProcessedCount})...",
+            SubscriberName, Environment.ProcessId, Interlocked.Read(ref _processedCount));
+        await base.StopAsync(cancellationToken);
+    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -121,6 +133,7 @@ public abstract class RabbitMqTopicSubscriberBase : BackgroundService
         var connectionClosedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         connection.ConnectionShutdownAsync += (_, args) =>
         {
+            _connectionProvider?.ReportSubscriberConnection(false);
             _logger.LogWarning("[{Subscriber}] Kết nối RabbitMQ đóng: {Reason}", SubscriberName, args.ReplyText);
             connectionClosedTcs.TrySetResult();
             return Task.CompletedTask;
@@ -138,12 +151,14 @@ public abstract class RabbitMqTopicSubscriberBase : BackgroundService
             consumer: consumer,
             cancellationToken: stoppingToken);
 
+        _connectionProvider?.ReportSubscriberConnection(true);
         _logger.LogInformation(
             "[{Subscriber}] Đang lắng nghe Queue '{Queue}' gắn Exchange '{Exchange}' với keys [{Keys}].",
             SubscriberName, QueueName, _options.EventsExchange, string.Join(", ", BindingRoutingKeys));
 
         using var registration = stoppingToken.Register(() => connectionClosedTcs.TrySetResult());
         await connectionClosedTcs.Task;
+        _connectionProvider?.ReportSubscriberConnection(false);
     }
 
     private async Task ProcessDeliveryAsync(
@@ -184,7 +199,15 @@ public abstract class RabbitMqTopicSubscriberBase : BackgroundService
 
         try
         {
+            using var scope = _logger.BeginScope(new Dictionary<string, object>
+            {
+                ["CorrelationId"] = string.IsNullOrWhiteSpace(lifecycleEvent.CorrelationId)
+                    ? lifecycleEvent.MessageEventId.ToString("N")[..12]
+                    : lifecycleEvent.CorrelationId
+            });
+
             await HandleEventAsync(lifecycleEvent, eventArgs.RoutingKey, stoppingToken);
+            Interlocked.Increment(ref _processedCount);
             await channel.BasicAckAsync(deliveryTag, multiple: false, cancellationToken: stoppingToken);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)

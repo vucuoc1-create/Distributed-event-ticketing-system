@@ -27,10 +27,11 @@ public sealed class BookingNotificationSubscriber : RabbitMqTopicSubscriberBase
 
     public BookingNotificationSubscriber(
         IOptions<RabbitMqOptions> options,
+        RabbitMqConnectionProvider connectionProvider,
         NotificationStore store,
         IHubContext<NotificationHub> hubContext,
         ILogger<BookingNotificationSubscriber> logger)
-        : base(options, logger)
+        : base(options, logger, connectionProvider)
     {
         _store = store;
         _hubContext = hubContext;
